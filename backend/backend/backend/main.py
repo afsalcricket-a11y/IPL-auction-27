@@ -1,6 +1,7 @@
 import os
-import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -14,6 +15,14 @@ load_dotenv()
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://afsalcricket-a11y.github.io,http://localhost:5173,http://127.0.0.1:5500",
+    ).split(",")
+    if o.strip()
+]
 
 sb: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 engine = AuctionEngine(sb)
@@ -26,63 +35,57 @@ async def lifespan(app: FastAPI):
     await engine.stop()
 
 
-app = FastAPI(title="IPL-auction-27 Engine", lifespan=lifespan)
+app = FastAPI(title="IPL Auction 27 Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://afsalcricket-a11y.github.io",
-        "http://localhost:5173",
-        "http://127.0.0.1:5500",
-        "*",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-def get_current_uid(authorization: str = Header(default="")) -> str:
-    if not authorization.startswith("Bearer "):
+async def get_current_uid(authorization: Optional[str] = Header(None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing Bearer token")
     token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        raise HTTPException(401, "Empty token")
     try:
         user_resp = sb.auth.get_user(token)
         if not user_resp or not user_resp.user:
-            raise HTTPException(401, "Invalid session token")
+            raise HTTPException(401, "Invalid Supabase session")
         return str(user_resp.user.id)
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(401, "Session verification failed")
+        raise HTTPException(401, "Token verification failed")
 
 
 @app.get("/health")
-def health():
+async def health():
     return {"status": "ok"}
 
 
 @app.get("/time")
-def server_time():
-    return {"server_ms": int(time.time() * 1000)}
+async def server_time():
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    return {"server_ms": now_ms}
 
 
 @app.post("/rooms/{code}/bid")
-async def place_bid(code: str, uid: str = Depends(get_current_uid)):
+async def bid_endpoint(code: str, uid: str = Depends(get_current_uid)):
     return await engine.place_bid(code.upper(), uid)
 
 
 @app.post("/rooms/{code}/rtm")
-async def rtm_action(
-    code: str, body: RtmRequest, uid: str = Depends(get_current_uid)
+async def rtm_endpoint(
+    code: str, req: RtmRequest, uid: str = Depends(get_current_uid)
 ):
-    return await engine.handle_rtm(code.upper(), uid, body.action, body.amt, body.m)
+    return await engine.handle_rtm(code.upper(), uid, req.action, req.amt, req.m)
 
 
 @app.post("/rooms/{code}/control")
-async def room_control(
-    code: str, body: ControlRequest, uid: str = Depends(get_current_uid)
+async def control_endpoint(
+    code: str, req: ControlRequest, uid: str = Depends(get_current_uid)
 ):
-    return await engine.host_control(code.upper(), uid, body.act)
+    return await engine.host_control(code.upper(), uid, req.act, req.p)
