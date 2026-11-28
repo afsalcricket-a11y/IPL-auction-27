@@ -1,0 +1,537 @@
+import asyncio
+import logging
+import os
+import random
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException
+from supabase import Client
+
+from models import next_bid_increment
+
+logger = logging.getLogger("auction_engine")
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def parse_ts(val: Optional[str]) -> Optional[datetime]:
+    if not val:
+        return None
+    return datetime.fromisoformat(val.replace("Z", "+00:00"))
+
+
+class AuctionEngine:
+    def __init__(self, sb: Client):
+        self.sb = sb
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._players_cache: Dict[int, Dict[str, Any]] = {}
+        self._task: Optional[asyncio.Task] = None
+        self.ai_enabled = os.getenv("AI_ENABLED", "false").lower() == "true"
+
+    def lock_for(self, code: str) -> asyncio.Lock:
+        if code not in self._locks:
+            self._locks[code] = asyncio.Lock()
+        return self._locks[code]
+
+    async def start(self):
+        await self._load_players_cache()
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self):
+        if self._task:
+            self._task.cancel()
+
+    async def _load_players_cache(self):
+        res = self.sb.table("players").select("*").execute()
+        self._players_cache = {p["id"]: p for p in (res.data or [])}
+
+    async def _get_player(self, pid: int) -> Optional[Dict[str, Any]]:
+        if pid not in self._players_cache:
+            await self._load_players_cache()
+        return self._players_cache.get(pid)
+
+    def _get_room(self, code: str) -> Optional[Dict[str, Any]]:
+        res = self.sb.table("rooms").select("*").eq("code", code).execute()
+        return res.data[0] if res.data else None
+
+    def _team_stats(self, code: str, team: str) -> Dict[str, Any]:
+        rt_res = (
+            self.sb.table("room_teams")
+            .select("*")
+            .eq("room", code)
+            .eq("team", team)
+            .execute()
+        )
+        rt = rt_res.data[0] if rt_res.data else {"purse": 120.0, "rtm": None}
+        purse = float(rt["purse"]) if rt.get("purse") is not None else 120.0
+
+        sold_res = (
+            self.sb.table("room_players")
+            .select("pid")
+            .eq("room", code)
+            .eq("team", team)
+            .eq("status", "sold")
+            .execute()
+        )
+        sold_pids = [r["pid"] for r in (sold_res.data or [])]
+        squad_count = len(sold_pids)
+        overseas_count = sum(
+            1
+            for pid in sold_pids
+            if self._players_cache.get(pid, {}).get("country", "India") != "India"
+        )
+
+        ret_res = (
+            self.sb.table("retention")
+            .select("id")
+            .eq("room", code)
+            .eq("team", team)
+            .eq("choice", "retain")
+            .execute()
+        )
+        ret_count = len(ret_res.data or [])
+        rtm_cards = (
+            int(rt["rtm"])
+            if rt.get("rtm") is not None and rt.get("rtm") != 1
+            else max(0, 6 - ret_count)
+        )
+        return {
+            "purse": purse,
+            "squad": squad_count,
+            "overseas": overseas_count,
+            "rtm": rtm_cards,
+        }
+
+    def _can_acquire(
+        self, room: Dict[str, Any], team: str, player: Dict[str, Any], price: float
+    ) -> Optional[str]:
+        stats = self._team_stats(room["code"], team)
+        if stats["purse"] < price:
+            return f"Insufficient purse (₹{stats['purse']:.2f} Cr left)"
+        if room.get("mode") != "classic":
+            if stats["squad"] >= 25:
+                return "Squad full (25/25)"
+            if player.get("country", "India") != "India" and stats["overseas"] >= 8:
+                return "Overseas limit reached (8/8)"
+        return None
+
+    # -------------------- PUBLIC API ACTIONS --------------------
+
+    async def place_bid(self, code: str, uid: str) -> Dict[str, Any]:
+        async with self.lock_for(code):
+            room = self._get_room(code)
+            if not room:
+                raise HTTPException(404, "Room not found")
+            if room.get("status") != "live" or not room.get("cur"):
+                raise HTTPException(400, "Bidding is not currently live")
+            if room.get("rtm_on"):
+                raise HTTPException(400, "RTM decision in progress")
+
+            mem_res = (
+                self.sb.table("members")
+                .select("team,removed")
+                .eq("room", code)
+                .eq("uid", uid)
+                .execute()
+            )
+            mem = mem_res.data[0] if mem_res.data else None
+            if not mem or mem.get("removed") or not mem.get("team"):
+                raise HTTPException(403, "Pick a franchise before bidding")
+
+            team = mem["team"]
+            if room.get("bidder") == team:
+                raise HTTPException(400, "Your franchise already holds the highest bid")
+
+            player = await self._get_player(room["cur"])
+            if not player:
+                raise HTTPException(404, "Player not found")
+
+            cur_bid = float(room.get("bid") or 0)
+            base_price = float(player.get("base") or 0.2)
+            new_bid = (
+                round(cur_bid + next_bid_increment(cur_bid), 2)
+                if room.get("bidder")
+                else round(base_price, 2)
+            )
+
+            max_bid = float(room.get("max_bid") or 0)
+            if max_bid > 0 and new_bid > max_bid:
+                raise HTTPException(400, f"Exceeds host max bid cap (₹{max_bid:.2f} Cr)")
+
+            err = self._can_acquire(room, team, player, new_bid)
+            if err:
+                raise HTTPException(400, err)
+
+            bid_sec = int(room.get("bid_sec") or 10)
+            ends_at = utc_now() + timedelta(seconds=bid_sec)
+            self.sb.table("rooms").update(
+                {
+                    "bid": new_bid,
+                    "bidder": team,
+                    "ends_at": iso(ends_at),
+                }
+            ).eq("code", code).execute()
+
+            return {"ok": True, "bid": new_bid, "bidder": team}
+
+    async def handle_rtm(
+        self, code: str, uid: str, action: str, amt: Optional[float], match: Optional[bool]
+    ) -> Dict[str, Any]:
+        async with self.lock_for(code):
+            room = self._get_room(code)
+            if not room or not room.get("rtm_on") or not room.get("cur"):
+                raise HTTPException(400, "No active RTM window")
+
+            mem_res = (
+                self.sb.table("members")
+                .select("team,removed")
+                .eq("room", code)
+                .eq("uid", uid)
+                .execute()
+            )
+            mem = mem_res.data[0] if mem_res.data else None
+            team = mem["team"] if mem and not mem.get("removed") else None
+            if not team:
+                raise HTTPException(403, "No active franchise")
+
+            stage = int(room.get("rtm_stage") or 1)
+            cur_bid = float(room.get("bid") or 0)
+            player = await self._get_player(room["cur"])
+
+            if stage == 1:
+                if team != room.get("rtm_team"):
+                    raise HTTPException(403, f"Only {room.get('rtm_team')} can act in RTM Stage 1")
+                if action == "respond" and match is False:
+                    await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
+                    return {"ok": True}
+                if action == "raise":
+                    if amt is None or round(amt, 2) < cur_bid:
+                        raise HTTPException(400, f"RTM counter-offer must be at least ₹{cur_bid:.2f} Cr")
+                    raised = round(amt, 2)
+                    err = self._can_acquire(room, team, player, raised)
+                    if err:
+                        raise HTTPException(400, err)
+                    ends_at = utc_now() + timedelta(seconds=15)
+                    self.sb.table("rooms").update(
+                        {
+                            "bid": raised,
+                            "rtm_stage": 2,
+                            "ends_at": iso(ends_at),
+                        }
+                    ).eq("code", code).execute()
+                    return {"ok": True, "rtm_stage": 2, "bid": raised}
+                raise HTTPException(400, "Invalid RTM Stage 1 action")
+
+            if stage == 2:
+                if team != room.get("bidder"):
+                    raise HTTPException(403, f"Only {room.get('bidder')} can decide in RTM Stage 2")
+                if action == "respond" and match is True:
+                    err = self._can_acquire(room, team, player, cur_bid)
+                    if err:
+                        raise HTTPException(400, err)
+                    await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
+                    return {"ok": True}
+                if action == "respond" and match is False:
+                    await self._finalize_sale(room, player, room["rtm_team"], cur_bid, use_rtm=True)
+                    return {"ok": True}
+                raise HTTPException(400, "Invalid RTM Stage 2 action")
+
+            raise HTTPException(400, "Invalid RTM state")
+
+    async def host_control(self, code: str, uid: str, act: str) -> Dict[str, Any]:
+        async with self.lock_for(code):
+            room = self._get_room(code)
+            if not room:
+                raise HTTPException(404, "Room not found")
+            if str(room.get("admin")) != str(uid):
+                raise HTTPException(403, "Only the room host can perform this action")
+
+            now = utc_now()
+            if act == "start":
+                self.sb.table("rooms").update(
+                    {
+                        "status": "live",
+                        "phase": "auction",
+                        "cur": None,
+                        "next_at": iso(now),
+                    }
+                ).eq("code", code).execute()
+                await self._advance_next_lot(self._get_room(code))
+
+            elif act == "pause" and room.get("status") == "live":
+                ends_at = parse_ts(room.get("ends_at"))
+                left_ms = max(1000, int((ends_at - now).total_seconds() * 1000)) if ends_at else 5000
+                self.sb.table("rooms").update(
+                    {"status": "paused", "left_ms": left_ms}
+                ).eq("code", code).execute()
+
+            elif act == "resume" and room.get("status") == "paused":
+                left_ms = int(room.get("left_ms") or 5000)
+                ends_at = now + timedelta(milliseconds=left_ms)
+                self.sb.table("rooms").update(
+                    {"status": "live", "ends_at": iso(ends_at), "left_ms": None}
+                ).eq("code", code).execute()
+
+            elif act == "skip" and room.get("cur"):
+                player = await self._get_player(room["cur"])
+                await self._mark_unsold(room, player)
+
+            elif act == "end":
+                self.sb.table("rooms").update(
+                    {"status": "ended", "cur": None, "rtm_on": False}
+                ).eq("code", code).execute()
+
+            return {"ok": True}
+
+    # -------------------- BACKGROUND ENGINE LOOP --------------------
+
+    async def _loop(self):
+        while True:
+            try:
+                res = (
+                    self.sb.table("rooms")
+                    .select("*")
+                    .eq("status", "live")
+                    .neq("phase", "retention")
+                    .execute()
+                )
+                for room in res.data or []:
+                    await self._tick_room(room["code"])
+            except Exception as exc:
+                logger.exception("Auction loop error: %s", exc)
+            await asyncio.sleep(0.25)
+
+    async def _tick_room(self, code: str):
+        async with self.lock_for(code):
+            room = self._get_room(code)
+            if not room or room.get("status") != "live" or room.get("phase") == "retention":
+                return
+
+            now = utc_now()
+            cur_pid = room.get("cur")
+
+            # Case 1: Between lots -> advance once result banner timer expires
+            if not cur_pid:
+                target = parse_ts(room.get("next_at")) or parse_ts(room.get("res_until"))
+                if not target or now >= target:
+                    await self._advance_next_lot(room)
+                return
+
+            player = await self._get_player(cur_pid)
+            if not player:
+                return
+
+            ends_at = parse_ts(room.get("ends_at"))
+            if not ends_at:
+                return
+
+            # Case 2: Active lot deadline expired
+            if now >= ends_at:
+                if room.get("rtm_on"):
+                    stage = int(room.get("rtm_stage") or 1)
+                    cur_bid = float(room.get("bid") or 0)
+                    if stage == 1:
+                        await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
+                    else:
+                        await self._finalize_sale(room, player, room["rtm_team"], cur_bid, use_rtm=True)
+                else:
+                    if not room.get("bidder"):
+                        await self._mark_unsold(room, player)
+                    else:
+                        await self._handle_hammer_down(room, player)
+                return
+
+            # Case 3: Optional AI team bidding when enabled for the room
+            if (self.ai_enabled or room.get("ai_enabled")) and not room.get("rtm_on"):
+                remaining_s = (ends_at - now).total_seconds()
+                bid_sec = int(room.get("bid_sec") or 10)
+                if 1.5 <= remaining_s <= max(2.0, bid_sec - 2.0) and random.random() < 0.12:
+                    await self._try_ai_bid(room, player)
+
+    async def _handle_hammer_down(self, room: Dict[str, Any], player: Dict[str, Any]):
+        bidder = room["bidder"]
+        cur_bid = float(room["bid"])
+        orig_team = player.get("team26") or player.get("cur_team")
+
+        if (
+            room.get("mode") == "m2"
+            and orig_team
+            and orig_team != bidder
+        ):
+            stats = self._team_stats(room["code"], orig_team)
+            can_buy = self._can_acquire(room, orig_team, player, cur_bid) is None
+            if stats["rtm"] > 0 and can_buy:
+                ends_at = utc_now() + timedelta(seconds=15)
+                self.sb.table("rooms").update(
+                    {
+                        "rtm_on": True,
+                        "rtm_team": orig_team,
+                        "rtm_stage": 1,
+                        "rtm_orig_bid": cur_bid,
+                        "ends_at": iso(ends_at),
+                    }
+                ).eq("code", room["code"]).execute()
+                return
+
+        await self._finalize_sale(room, player, bidder, cur_bid, use_rtm=False)
+
+    def _is_set_done(self, code: str, player: Dict[str, Any]) -> bool:
+        set_order = player.get("set_order") or 1
+        pend = (
+            self.sb.table("room_players")
+            .select("pid")
+            .eq("room", code)
+            .eq("status", "pending")
+            .neq("pid", player["id"])
+            .execute()
+        )
+        for row in pend.data or []:
+            p = self._players_cache.get(row["pid"])
+            if p and (p.get("set_order") or 1) == set_order:
+                return False
+        return True
+
+    async def _finalize_sale(
+        self,
+        room: Dict[str, Any],
+        player: Dict[str, Any],
+        winner_team: str,
+        price: float,
+        use_rtm: bool,
+    ):
+        set_done = self._is_set_done(room["code"], player)
+        self.sb.rpc(
+            "commit_lot_sale",
+            {
+                "p_code": room["code"],
+                "p_pid": player["id"],
+                "p_team": winner_team,
+                "p_price": price,
+                "p_use_rtm": use_rtm,
+                "p_set_done": set_done,
+            },
+        ).execute()
+
+    async def _mark_unsold(self, room: Dict[str, Any], player: Dict[str, Any]):
+        code = room["code"]
+        now = utc_now()
+        set_done = self._is_set_done(code, player)
+        wait = timedelta(seconds=6.5 if set_done else 3.0)
+
+        self.sb.table("room_players").update({"status": "unsold"}).eq("room", code).eq(
+            "pid", player["id"]
+        ).execute()
+
+        self.sb.table("rooms").update(
+            {
+                "cur": None,
+                "bid": 0,
+                "bidder": None,
+                "rtm_on": False,
+                "rtm_team": None,
+                "rtm_stage": 1,
+                "res_kind": "unsold",
+                "res_pid": player["id"],
+                "res_team": None,
+                "res_price": 0,
+                "res_setdone": set_done,
+                "res_until": iso(now + wait),
+                "next_at": iso(now + wait),
+            }
+        ).eq("code", code).execute()
+
+    async def _advance_next_lot(self, room: Dict[str, Any]):
+        code = room["code"]
+        pend_res = (
+            self.sb.table("room_players")
+            .select("pid")
+            .eq("room", code)
+            .eq("status", "pending")
+            .execute()
+        )
+        pending_pids = [r["pid"] for r in (pend_res.data or [])]
+        if not pending_pids:
+            self.sb.table("rooms").update(
+                {"status": "ended", "cur": None, "rtm_on": False}
+            ).eq("code", code).execute()
+            return
+
+        if not self._players_cache:
+            await self._load_players_cache()
+
+        candidates = [
+            self._players_cache[pid] for pid in pending_pids if pid in self._players_cache
+        ]
+        candidates.sort(key=lambda p: (p.get("set_order") or 99, p["id"]))
+        nxt = candidates[0]
+
+        bid_sec = int(room.get("bid_sec") or 10)
+        ends_at = utc_now() + timedelta(seconds=bid_sec)
+        self.sb.table("rooms").update(
+            {
+                "cur": nxt["id"],
+                "bid": float(nxt.get("base") or 0.2),
+                "bidder": None,
+                "rtm_on": False,
+                "rtm_team": None,
+                "rtm_stage": 1,
+                "rtm_orig_bid": None,
+                "res_kind": None,
+                "res_pid": None,
+                "res_team": None,
+                "res_price": None,
+                "res_until": None,
+                "next_at": None,
+                "ends_at": iso(ends_at),
+            }
+        ).eq("code", code).execute()
+
+    async def _try_ai_bid(self, room: Dict[str, Any], player: Dict[str, Any]):
+        code = room["code"]
+        mem_res = (
+            self.sb.table("members")
+            .select("team")
+            .eq("room", code)
+            .eq("removed", False)
+            .execute()
+        )
+        human_teams = {m["team"] for m in (mem_res.data or []) if m.get("team")}
+        all_teams = ["CSK", "MI", "RCB", "KKR", "DC", "SRH", "RR", "PBKS", "GT", "LSG"]
+        ai_teams = [t for t in all_teams if t not in human_teams and t != room.get("bidder")]
+        if not ai_teams:
+            return
+
+        cur_bid = float(room.get("bid") or 0)
+        base_price = float(player.get("base") or 0.2)
+        new_bid = (
+            round(cur_bid + next_bid_increment(cur_bid), 2)
+            if room.get("bidder")
+            else round(base_price, 2)
+        )
+        max_cap = float(room.get("max_bid") or 0)
+        if max_cap > 0 and new_bid > max_cap:
+            return
+
+        ai_ceiling = min(18.0, base_price * random.uniform(3.5, 7.5))
+        if new_bid > ai_ceiling:
+            return
+
+        random.shuffle(ai_teams)
+        for team in ai_teams:
+            if self._can_acquire(room, team, player, new_bid) is None:
+                bid_sec = int(room.get("bid_sec") or 10)
+                self.sb.table("rooms").update(
+                    {
+                        "bid": new_bid,
+                        "bidder": team,
+                        "ends_at": iso(utc_now() + timedelta(seconds=bid_sec)),
+                    }
+                ).eq("code", code).execute()
+                break
