@@ -3,7 +3,7 @@ import logging
 import os
 import random
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 from supabase import Client
@@ -11,6 +11,8 @@ from supabase import Client
 from models import next_bid_increment
 
 logger = logging.getLogger("auction_engine")
+
+ALL_TEAMS = ["CSK", "MI", "RCB", "KKR", "DC", "SRH", "RR", "PBKS", "GT", "LSG"]
 
 
 def utc_now() -> datetime:
@@ -60,6 +62,45 @@ class AuctionEngine:
     def _get_room(self, code: str) -> Optional[Dict[str, Any]]:
         res = self.sb.table("rooms").select("*").eq("code", code).execute()
         return res.data[0] if res.data else None
+
+    async def _ensure_room_seeded(self, room: Dict[str, Any]):
+        """Fixes Mode 1 (m1) ending immediately if room_players or room_teams were not pre-seeded."""
+        code = room["code"]
+        mode = room.get("mode") or "m2"
+
+        # Ensure all 10 teams exist in room_teams with default ₹120 Cr purse
+        rt_res = self.sb.table("room_teams").select("team").eq("room", code).execute()
+        existing_teams = {r["team"] for r in (rt_res.data or [])}
+        missing_teams = [
+            {"room": code, "team": t, "purse": 120.0}
+            for t in ALL_TEAMS
+            if t not in existing_teams
+        ]
+        if missing_teams:
+            self.sb.table("room_teams").insert(missing_teams).execute()
+
+        # Check if room_players already has entries
+        rp_res = self.sb.table("room_players").select("pid").eq("room", code).limit(1).execute()
+        if rp_res.data:
+            return
+
+        if not self._players_cache:
+            await self._load_players_cache()
+
+        all_players = list(self._players_cache.values())
+        if mode == "classic":
+            pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
+        else:
+            # Mode 1 (m1) & Mode 2 (m2): full 250-player v2 pool (or all players fallback)
+            pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
+
+        rows = [
+            {"room": code, "pid": p["id"], "status": "pending"}
+            for p in pool_players
+        ]
+        if rows:
+            for i in range(0, len(rows), 100):
+                self.sb.table("room_players").insert(rows[i : i + 100]).execute()
 
     def _team_stats(self, code: str, team: str) -> Dict[str, Any]:
         rt_res = (
@@ -171,15 +212,26 @@ class AuctionEngine:
 
             bid_sec = int(room.get("bid_sec") or 10)
             ends_at = utc_now() + timedelta(seconds=bid_sec)
-            self.sb.table("rooms").update(
-                {
-                    "bid": new_bid,
-                    "bidder": team,
-                    "ends_at": iso(ends_at),
-                }
-            ).eq("code", code).execute()
-
-            return {"ok": True, "bid": new_bid, "bidder": team}
+            upd = (
+                self.sb.table("rooms")
+                .update(
+                    {
+                        "bid": new_bid,
+                        "bidder": team,
+                        "ends_at": iso(ends_at),
+                    }
+                )
+                .eq("code", code)
+                .execute()
+            )
+            updated_room = upd.data[0] if upd.data else self._get_room(code)
+            return {
+                "ok": True,
+                "bid": new_bid,
+                "bidder": team,
+                "room": updated_room,
+                "server_ms": int(utc_now().timestamp() * 1000),
+            }
 
     async def handle_rtm(
         self, code: str, uid: str, action: str, amt: Optional[float], match: Optional[bool]
@@ -210,8 +262,7 @@ class AuctionEngine:
                     raise HTTPException(403, f"Only {room.get('rtm_team')} can act in RTM Stage 1")
                 if action == "respond" and match is False:
                     await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
-                    return {"ok": True}
-                if action == "raise":
+                elif action == "raise":
                     if amt is None or round(amt, 2) < cur_bid:
                         raise HTTPException(400, f"RTM counter-offer must be at least ₹{cur_bid:.2f} Cr")
                     raised = round(amt, 2)
@@ -226,10 +277,10 @@ class AuctionEngine:
                             "ends_at": iso(ends_at),
                         }
                     ).eq("code", code).execute()
-                    return {"ok": True, "rtm_stage": 2, "bid": raised}
-                raise HTTPException(400, "Invalid RTM Stage 1 action")
+                else:
+                    raise HTTPException(400, "Invalid RTM Stage 1 action")
 
-            if stage == 2:
+            elif stage == 2:
                 if team != room.get("bidder"):
                     raise HTTPException(403, f"Only {room.get('bidder')} can decide in RTM Stage 2")
                 if action == "respond" and match is True:
@@ -237,13 +288,18 @@ class AuctionEngine:
                     if err:
                         raise HTTPException(400, err)
                     await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
-                    return {"ok": True}
-                if action == "respond" and match is False:
+                elif action == "respond" and match is False:
                     await self._finalize_sale(room, player, room["rtm_team"], cur_bid, use_rtm=True)
-                    return {"ok": True}
-                raise HTTPException(400, "Invalid RTM Stage 2 action")
+                else:
+                    raise HTTPException(400, "Invalid RTM Stage 2 action")
+            else:
+                raise HTTPException(400, "Invalid RTM state")
 
-            raise HTTPException(400, "Invalid RTM state")
+            return {
+                "ok": True,
+                "room": self._get_room(code),
+                "server_ms": int(utc_now().timestamp() * 1000),
+            }
 
     async def host_control(self, code: str, uid: str, act: str) -> Dict[str, Any]:
         async with self.lock_for(code):
@@ -255,6 +311,7 @@ class AuctionEngine:
 
             now = utc_now()
             if act == "start":
+                await self._ensure_room_seeded(room)
                 self.sb.table("rooms").update(
                     {
                         "status": "live",
@@ -263,7 +320,8 @@ class AuctionEngine:
                         "next_at": iso(now),
                     }
                 ).eq("code", code).execute()
-                await self._advance_next_lot(self._get_room(code))
+                # Add +0.8s network propagation buffer on the very first lot so clients see the full countdown
+                await self._advance_next_lot(self._get_room(code), extra_sec=0.8)
 
             elif act == "pause" and room.get("status") == "live":
                 ends_at = parse_ts(room.get("ends_at"))
@@ -288,7 +346,11 @@ class AuctionEngine:
                     {"status": "ended", "cur": None, "rtm_on": False}
                 ).eq("code", code).execute()
 
-            return {"ok": True}
+            return {
+                "ok": True,
+                "room": self._get_room(code),
+                "server_ms": int(utc_now().timestamp() * 1000),
+            }
 
     # -------------------- BACKGROUND ENGINE LOOP --------------------
 
@@ -306,7 +368,7 @@ class AuctionEngine:
                     await self._tick_room(room["code"])
             except Exception as exc:
                 logger.exception("Auction loop error: %s", exc)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.2)
 
     async def _tick_room(self, code: str):
         async with self.lock_for(code):
@@ -317,7 +379,6 @@ class AuctionEngine:
             now = utc_now()
             cur_pid = room.get("cur")
 
-            # Case 1: Between lots -> advance once result banner timer expires
             if not cur_pid:
                 target = parse_ts(room.get("next_at")) or parse_ts(room.get("res_until"))
                 if not target or now >= target:
@@ -332,7 +393,6 @@ class AuctionEngine:
             if not ends_at:
                 return
 
-            # Case 2: Active lot deadline expired
             if now >= ends_at:
                 if room.get("rtm_on"):
                     stage = int(room.get("rtm_stage") or 1)
@@ -348,7 +408,6 @@ class AuctionEngine:
                         await self._handle_hammer_down(room, player)
                 return
 
-            # Case 3: Optional AI team bidding when enabled for the room
             if (self.ai_enabled or room.get("ai_enabled")) and not room.get("rtm_on"):
                 remaining_s = (ends_at - now).total_seconds()
                 bid_sec = int(room.get("bid_sec") or 10)
@@ -423,7 +482,7 @@ class AuctionEngine:
         code = room["code"]
         now = utc_now()
         set_done = self._is_set_done(code, player)
-        wait = timedelta(seconds=6.5 if set_done else 3.0)
+        wait = timedelta(seconds=2.0 if set_done else 1.5)
 
         self.sb.table("room_players").update({"status": "unsold"}).eq("room", code).eq(
             "pid", player["id"]
@@ -447,7 +506,7 @@ class AuctionEngine:
             }
         ).eq("code", code).execute()
 
-    async def _advance_next_lot(self, room: Dict[str, Any]):
+    async def _advance_next_lot(self, room: Dict[str, Any], extra_sec: float = 0.0):
         code = room["code"]
         pend_res = (
             self.sb.table("room_players")
@@ -472,7 +531,7 @@ class AuctionEngine:
         candidates.sort(key=lambda p: (p.get("set_order") or 99, p["id"]))
         nxt = candidates[0]
 
-        bid_sec = int(room.get("bid_sec") or 10)
+        bid_sec = float(room.get("bid_sec") or 10) + extra_sec
         ends_at = utc_now() + timedelta(seconds=bid_sec)
         self.sb.table("rooms").update(
             {
@@ -503,8 +562,7 @@ class AuctionEngine:
             .execute()
         )
         human_teams = {m["team"] for m in (mem_res.data or []) if m.get("team")}
-        all_teams = ["CSK", "MI", "RCB", "KKR", "DC", "SRH", "RR", "PBKS", "GT", "LSG"]
-        ai_teams = [t for t in all_teams if t not in human_teams and t != room.get("bidder")]
+        ai_teams = [t for t in ALL_TEAMS if t not in human_teams and t != room.get("bidder")]
         if not ai_teams:
             return
 
