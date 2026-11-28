@@ -3,7 +3,7 @@ import logging
 import os
 import random
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 from supabase import Client
@@ -13,6 +13,17 @@ from models import next_bid_increment
 logger = logging.getLogger("auction_engine")
 
 ALL_TEAMS = ["CSK", "MI", "RCB", "KKR", "DC", "SRH", "RR", "PBKS", "GT", "LSG"]
+
+RET_PLANS: Dict[str, List[float]] = {
+    "18_14_11_18_14_8": [18.0, 14.0, 11.0, 18.0, 14.0, 8.0],
+    "18_14_11": [18.0, 14.0, 11.0],
+    "18_14_8": [18.0, 14.0, 8.0],
+}
+
+
+def get_slabs(room: Optional[Dict[str, Any]]) -> List[float]:
+    plan = (room or {}).get("ret_plan") or "18_14_11_18_14_8"
+    return RET_PLANS.get(plan, RET_PLANS["18_14_11_18_14_8"])
 
 
 def utc_now() -> datetime:
@@ -64,7 +75,6 @@ class AuctionEngine:
         return res.data[0] if res.data else None
 
     def _active_teams(self, code: str) -> set:
-        """Teams currently controlled by an active (non-removed) player in the room."""
         mem_res = (
             self.sb.table("members")
             .select("team")
@@ -74,43 +84,92 @@ class AuctionEngine:
         )
         return {m["team"] for m in (mem_res.data or []) if m.get("team")}
 
-    async def _ensure_room_seeded(self, room: Dict[str, Any]):
-        """Ensures Mode 1 (m1), Mode 2 (m2), and Classic always have all teams & players seeded."""
+    async def _ensure_room_seeded(self, room: Dict[str, Any], apply_retentions: bool = False):
+        """Seeds room_teams and room_players for Mode 1 (no retention), Mode 2 (with retention/RTM), and Classic."""
         code = room["code"]
-        mode = (room.get("mode") or "m2").strip().lower()
-
-        rt_res = self.sb.table("room_teams").select("team").eq("room", code).execute()
-        existing_teams = {r["team"] for r in (rt_res.data or [])}
-        missing_teams = [
-            {"room": code, "team": t, "purse": 120.0}
-            for t in ALL_TEAMS
-            if t not in existing_teams
-        ]
-        if missing_teams:
-            self.sb.table("room_teams").insert(missing_teams).execute()
-
-        # Check if there are any pending players; if room_players is empty, seed it
-        rp_res = self.sb.table("room_players").select("pid").eq("room", code).limit(1).execute()
-        if rp_res.data:
-            return
+        mode = (room.get("mode") or "m1").strip().lower()
+        slabs = get_slabs(room)
+        max_ret = len(slabs)
 
         if not self._players_cache:
             await self._load_players_cache()
 
-        all_players = list(self._players_cache.values())
-        if mode == "classic":
-            pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
-        else:
-            # Mode 1 (m1) & Mode 2 (m2): full 250-player v2 pool (or all players fallback)
-            pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
-
-        rows = [
-            {"room": code, "pid": p["id"], "status": "pending"}
-            for p in pool_players
+        # 1. Ensure all 10 teams exist in room_teams with ₹120 Cr
+        rt_res = self.sb.table("room_teams").select("*").eq("room", code).execute()
+        existing_rt = {r["team"]: r for r in (rt_res.data or [])}
+        missing_teams = [
+            {"room": code, "team": t, "purse": 120.0, "rtm": 0 if mode != "m2" else None}
+            for t in ALL_TEAMS
+            if t not in existing_rt
         ]
-        if rows:
+        if missing_teams:
+            self.sb.table("room_teams").insert(missing_teams).execute()
+
+        # 2. Gather retained players ONLY in Mode 2
+        retained_by_team: Dict[str, list] = {t: [] for t in ALL_TEAMS}
+        retained_pids = set()
+        if mode == "m2":
+            ret_res = (
+                self.sb.table("retention")
+                .select("*")
+                .eq("room", code)
+                .eq("choice", "retain")
+                .order("id")
+                .execute()
+            )
+            for row in ret_res.data or []:
+                tm = row.get("team")
+                pid = row.get("pid")
+                if tm in retained_by_team and pid and len(retained_by_team[tm]) < max_ret:
+                    retained_by_team[tm].append(pid)
+                    retained_pids.add(pid)
+
+        # 3. Seed room_players if not already seeded
+        rp_res = self.sb.table("room_players").select("pid").eq("room", code).limit(1).execute()
+        if not rp_res.data:
+            all_players = list(self._players_cache.values())
+            if mode == "classic":
+                pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
+            else:
+                pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
+
+            rows = []
+            for p in pool_players:
+                pid = p["id"]
+                if mode == "m2" and pid in retained_pids:
+                    owner = next((t for t, plist in retained_by_team.items() if pid in plist), None)
+                    idx = retained_by_team[owner].index(pid) if owner else 0
+                    slab = slabs[idx] if idx < len(slabs) else slabs[-1]
+                    rows.append({
+                        "room": code,
+                        "pid": pid,
+                        "status": "sold",
+                        "team": owner,
+                        "price": slab,
+                        "sold_at": iso(utc_now()),
+                    })
+                else:
+                    rows.append({"room": code, "pid": pid, "status": "pending"})
+
             for i in range(0, len(rows), 100):
                 self.sb.table("room_players").insert(rows[i : i + 100]).execute()
+
+        # 4. In Mode 1 (no retention), ensure RTM is 0 so no RTM prompts ever fire
+        if mode != "m2":
+            self.sb.table("room_teams").update({"rtm": 0}).eq("room", code).execute()
+
+        # 5. Apply retention purse deductions & RTM card counts in Mode 2
+        if apply_retentions and mode == "m2":
+            for t in ALL_TEAMS:
+                plist = retained_by_team.get(t, [])
+                cost = sum(slabs[i] for i in range(len(plist)))
+                rtm_cards = max(0, 6 - len(plist))
+                cur_rt = existing_rt.get(t, {})
+                if cur_rt.get("rtm") is None or float(cur_rt.get("purse", 120.0)) == 120.0:
+                    self.sb.table("room_teams").update({
+                        "purse": round(max(0.0, 120.0 - cost), 2),
+                        "rtm": rtm_cards,
+                    }).eq("room", code).eq("team", t).execute()
 
     def _team_stats(self, code: str, team: str) -> Dict[str, Any]:
         rt_res = (
@@ -232,6 +291,7 @@ class AuctionEngine:
                     }
                 )
                 .eq("code", code)
+                .eq("cur", room["cur"])
                 .execute()
             )
             updated_room = upd.data[0] if upd.data else self._get_room(code)
@@ -311,7 +371,7 @@ class AuctionEngine:
                 "server_ms": int(utc_now().timestamp() * 1000),
             }
 
-    async def host_control(self, code: str, uid: str, act: str) -> Dict[str, Any]:
+    async def host_control(self, code: str, uid: str, act: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         async with self.lock_for(code):
             room = self._get_room(code)
             if not room:
@@ -320,22 +380,51 @@ class AuctionEngine:
                 raise HTTPException(403, "Only the room host can perform this action")
 
             now = utc_now()
-            if act == "start":
-                await self._ensure_room_seeded(room)
-                fast_sec = int(room.get("bid_sec") or 6)
-                if fast_sec >= 10:
-                    fast_sec = 6
+            if act in ("start", "finish_retention"):
+                mode = (room.get("mode") or "m1").strip().lower()
+                apply_ret = mode == "m2" and (act == "finish_retention" or room.get("phase") == "retention")
+                await self._ensure_room_seeded(room, apply_retentions=apply_ret)
+                sec = int(room.get("bid_sec") or 6)
                 self.sb.table("rooms").update(
                     {
                         "status": "live",
                         "phase": "auction",
                         "late_join": True,
-                        "bid_sec": fast_sec,
+                        "rtm_on": False,
+                        "bid_sec": sec,
                         "cur": None,
                         "next_at": iso(now),
                     }
                 ).eq("code", code).execute()
-                await self._advance_next_lot(self._get_room(code), extra_sec=0.4)
+                await self._advance_next_lot(self._get_room(code), extra_sec=0.3)
+
+            elif act == "settings" and payload:
+                upd_fields: Dict[str, Any] = {}
+                if "bid_sec" in payload:
+                    new_sec = max(3, min(30, int(payload["bid_sec"])))
+                    upd_fields["bid_sec"] = new_sec
+                    if room.get("status") == "live" and room.get("cur"):
+                        upd_fields["ends_at"] = iso(now + timedelta(seconds=new_sec))
+                if "max_bid" in payload:
+                    upd_fields["max_bid"] = float(payload["max_bid"] or 0)
+                if "ret_plan" in payload and payload["ret_plan"] in RET_PLANS:
+                    upd_fields["ret_plan"] = payload["ret_plan"]
+                if "late_join" in payload:
+                    upd_fields["late_join"] = bool(payload["late_join"])
+                if "spectators" in payload:
+                    upd_fields["spectators"] = bool(payload["spectators"])
+                if "ret_visible" in payload:
+                    upd_fields["ret_visible"] = bool(payload["ret_visible"])
+                if "listed" in payload:
+                    upd_fields["listed"] = bool(payload["listed"])
+                if upd_fields:
+                    try:
+                        self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
+                    except Exception:
+                        # Fallback if ret_plan column hasn't been added via SQL yet
+                        upd_fields.pop("ret_plan", None)
+                        if upd_fields:
+                            self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
 
             elif act == "pause" and room.get("status") == "live":
                 ends_at = parse_ts(room.get("ends_at"))
@@ -382,7 +471,7 @@ class AuctionEngine:
                     await self._tick_room(room["code"])
             except Exception as exc:
                 logger.exception("Auction loop error: %s", exc)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.08)
 
     async def _tick_room(self, code: str):
         async with self.lock_for(code):
@@ -435,9 +524,9 @@ class AuctionEngine:
         orig_team = player.get("team26") or player.get("cur_team")
         active = self._active_teams(room["code"])
 
-        # Never ask RTM for an inactive/unclaimed franchise
+        # RTM ONLY applies in Mode 2 (m2) AND when orig_team is an active player in the room
         if (
-            room.get("mode") == "m2"
+            (room.get("mode") or "").strip().lower() == "m2"
             and orig_team
             and orig_team != bidder
             and orig_team in active
@@ -500,8 +589,7 @@ class AuctionEngine:
         code = room["code"]
         now = utc_now()
         set_done = self._is_set_done(code, player)
-        # Fast 1.2s banner so next player displays almost immediately
-        wait = timedelta(seconds=1.2)
+        wait = timedelta(seconds=0.8)
 
         self.sb.table("room_players").update({"status": "unsold"}).eq("room", code).eq(
             "pid", player["id"]
