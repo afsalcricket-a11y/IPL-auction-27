@@ -1,15 +1,15 @@
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from supabase import Client, create_client
 
 from auction_engine import AuctionEngine
-from models import ControlRequest, RtmRequest
+from models import RtmRequest
 
 load_dotenv()
 
@@ -86,6 +86,10 @@ async def rtm_endpoint(
 
 @app.post("/rooms/{code}/control")
 async def control_endpoint(
-    code: str, req: ControlRequest, uid: str = Depends(get_current_uid)
+    code: str,
+    body: Dict[str, Any] = Body(default={}),
+    uid: str = Depends(get_current_uid),
 ):
-    return await engine.host_control(code.upper(), uid, req.act, req.p)
+    act = str(body.get("act") or "")
+    payload = body.get("p") if isinstance(body.get("p"), dict) else body
+    return await engine.host_control(code.upper(), uid, act, payload)
