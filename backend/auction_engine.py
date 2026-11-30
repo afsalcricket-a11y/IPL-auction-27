@@ -85,7 +85,11 @@ class AuctionEngine:
         return {m["team"] for m in (mem_res.data or []) if m.get("team")}
 
     async def _ensure_room_seeded(self, room: Dict[str, Any], apply_retentions: bool = False):
-        """Seeds room_teams and room_players for Mode 1 (no retention), Mode 2 (with retention/RTM), and Classic."""
+        """
+        Ensures:
+        1) Every retained player in Mode 2 is marked 'sold' (removed from auction pool).
+        2) Every non-retained player across all teams is in room_players as 'pending' so they enter the auction.
+        """
         code = room["code"]
         mode = (room.get("mode") or "m1").strip().lower()
         slabs = get_slabs(room)
@@ -107,7 +111,7 @@ class AuctionEngine:
 
         # 2. Gather retained players ONLY in Mode 2
         retained_by_team: Dict[str, list] = {t: [] for t in ALL_TEAMS}
-        retained_pids = set()
+        retained_owner_slab: Dict[int, tuple] = {}
         if mode == "m2":
             ret_res = (
                 self.sb.table("retention")
@@ -121,26 +125,29 @@ class AuctionEngine:
                 tm = row.get("team")
                 pid = row.get("pid")
                 if tm in retained_by_team and pid and len(retained_by_team[tm]) < max_ret:
-                    retained_by_team[tm].append(pid)
-                    retained_pids.add(pid)
-
-        # 3. Seed room_players if not already seeded
-        rp_res = self.sb.table("room_players").select("pid").eq("room", code).limit(1).execute()
-        if not rp_res.data:
-            all_players = list(self._players_cache.values())
-            if mode == "classic":
-                pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
-            else:
-                pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
-
-            rows = []
-            for p in pool_players:
-                pid = p["id"]
-                if mode == "m2" and pid in retained_pids:
-                    owner = next((t for t, plist in retained_by_team.items() if pid in plist), None)
-                    idx = retained_by_team[owner].index(pid) if owner else 0
+                    idx = len(retained_by_team[tm])
                     slab = slabs[idx] if idx < len(slabs) else slabs[-1]
-                    rows.append({
+                    retained_by_team[tm].append(pid)
+                    retained_owner_slab[pid] = (tm, slab)
+
+        # 3. Determine target pool of players
+        all_players = list(self._players_cache.values())
+        if mode == "classic":
+            pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
+        else:
+            pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
+
+        # Check existing room_players rows so we insert any missing non-retained players AND mark retained ones sold
+        rp_res = self.sb.table("room_players").select("pid,status").eq("room", code).execute()
+        existing_rp = {r["pid"]: r["status"] for r in (rp_res.data or [])}
+
+        to_insert = []
+        for p in pool_players:
+            pid = p["id"]
+            if pid in retained_owner_slab:
+                owner, slab = retained_owner_slab[pid]
+                if pid not in existing_rp:
+                    to_insert.append({
                         "room": code,
                         "pid": pid,
                         "status": "sold",
@@ -148,13 +155,23 @@ class AuctionEngine:
                         "price": slab,
                         "sold_at": iso(utc_now()),
                     })
-                else:
-                    rows.append({"room": code, "pid": pid, "status": "pending"})
+                elif existing_rp[pid] == "pending":
+                    self.sb.table("room_players").update({
+                        "status": "sold",
+                        "team": owner,
+                        "price": slab,
+                        "sold_at": iso(utc_now()),
+                    }).eq("room", code).eq("pid", pid).execute()
+            else:
+                # Non-retained player: ensure present in room_players as 'pending'
+                if pid not in existing_rp:
+                    to_insert.append({"room": code, "pid": pid, "status": "pending"})
 
-            for i in range(0, len(rows), 100):
-                self.sb.table("room_players").insert(rows[i : i + 100]).execute()
+        if to_insert:
+            for i in range(0, len(to_insert), 100):
+                self.sb.table("room_players").insert(to_insert[i : i + 100]).execute()
 
-        # 4. In Mode 1 (no retention), ensure RTM is 0 so no RTM prompts ever fire
+        # 4. In Mode 1 / Classic (no retention), ensure RTM is 0 so no RTM prompts ever fire
         if mode != "m2":
             self.sb.table("room_teams").update({"rtm": 0}).eq("room", code).execute()
 
@@ -421,7 +438,6 @@ class AuctionEngine:
                     try:
                         self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
                     except Exception:
-                        # Fallback if ret_plan column hasn't been added via SQL yet
                         upd_fields.pop("ret_plan", None)
                         if upd_fields:
                             self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
@@ -486,6 +502,18 @@ class AuctionEngine:
                 target = parse_ts(room.get("next_at")) or parse_ts(room.get("res_until"))
                 if not target or now >= target:
                     await self._advance_next_lot(room)
+                return
+
+            # If the current player was just retained mid-auction (status != 'pending'), immediately remove from block & advance!
+            rp_cur = (
+                self.sb.table("room_players")
+                .select("status")
+                .eq("room", code)
+                .eq("pid", cur_pid)
+                .execute()
+            )
+            if rp_cur.data and rp_cur.data[0].get("status") != "pending":
+                await self._advance_next_lot(room)
                 return
 
             player = await self._get_player(cur_pid)
