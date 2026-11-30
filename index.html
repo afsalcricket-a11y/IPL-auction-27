@@ -74,7 +74,57 @@ const sq=t=>S.room_players.filter(x=>x.team==t&&x.status=='sold');
 const teamRtm=t=>{const r=S.rooms;if(!r||r.mode!='m2'||!t)return 0;const rt=S.room_teams.find(x=>x.team==t);const retN=S.retention.filter(x=>x.team==t&&x.choice=='retain').length;return rt&&rt.rtm!=null&&rt.rtm!==1?rt.rtm:Math.max(0,6-retN)};
 const withTimeout=(p,ms=5000)=>Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
 async function rpc(f,a){const{error}=await sb.rpc(f,a);if(error){alert(error.message);return false}if(S.code){await Promise.all(['rooms','room_teams','room_players','members','retention','ret_lock'].map(ld));render()}return true}
-const ad=(act,p)=>{sfxClick();return api('control',{act,p})},pick=t=>{sfxClick();S.lateRetOpen=true;return rpc('pick_team',{c:S.code,t})},rt=(i,ok)=>{sfxClick();return rpc('respond_trade',{i,ok})};
+const ad=(act,p)=>{sfxClick();return api('control',{act,p})},pick=t=>{sfxClick();S.lateRetOpen=true;return rpc('pick_team',{c:S.code,t})},async function rt(i,ok){
+ sfxClick();
+ const tr=S.trades.find(x=>x.id==i);
+ if(!tr)return rpc('respond_trade',{i,ok});
+ if(!ok){
+  try{
+   const{error}=await sb.rpc('respond_trade',{i,ok:false});
+   if(!error){await Promise.all(['trades','rooms','room_teams','room_players','members'].map(ld));render();return true}
+  }catch{}
+  const{error}=await sb.from('trades').update({status:'rejected'}).eq('id',i);
+  if(error)return alert(error.message);
+  await ld('trades');render();return true;
+ }
+ const giveIds=Array.from(new Set(tr.give_pids||(tr.give_pid?[tr.give_pid]:[])));
+ const getIds=Array.from(new Set(tr.get_pids||(tr.get_pid?[tr.get_pid]:[])));
+ const gc=Math.max(0,+(tr.give_cash||0)||0),rc=Math.max(0,+(tr.get_cash||0)||0);
+ const err=validateTradePlan(tr.from_team,tr.to_team,giveIds,gc,getIds,rc);
+ if(err){alert('Cannot accept trade: '+err);return false}
+
+ try{
+  const{error}=await sb.rpc('respond_trade',{i,ok:true});
+  if(!error){
+   await Promise.all(['trades','rooms','room_teams','room_players','members'].map(ld));
+   const stillPending=S.trades.some(x=>x.id==i&&x.status=='pending');
+   if(!stillPending){
+    await sb.from('chat').insert({room:S.code,name:'🔄 TRADE ALERT',msg:`${tr.from_team} ⇄ ${tr.to_team} trade completed!`});
+    await ld('chat');render();return true;
+   }
+  }
+ }catch{}
+
+ for(const pid of giveIds){
+  const{error}=await sb.from('room_players').update({team:tr.to_team}).eq('room',S.code).eq('pid',pid).eq('team',tr.from_team).eq('status','sold');
+  if(error)return alert(error.message);
+ }
+ for(const pid of getIds){
+  const{error}=await sb.from('room_players').update({team:tr.from_team}).eq('room',S.code).eq('pid',pid).eq('team',tr.to_team).eq('status','sold');
+  if(error)return alert(error.message);
+ }
+ const rtFrom=S.room_teams.find(x=>x.team==tr.from_team)||{purse:120};
+ const rtTo=S.room_teams.find(x=>x.team==tr.to_team)||{purse:120};
+ const netFromPurse=+(+(rtFrom.purse??120)-gc+rc).toFixed(2);
+ const netToPurse=+(+(rtTo.purse??120)-rc+gc).toFixed(2);
+ await sb.from('room_teams').update({purse:netFromPurse}).eq('room',S.code).eq('team',tr.from_team);
+ await sb.from('room_teams').update({purse:netToPurse}).eq('room',S.code).eq('team',tr.to_team);
+ await sb.from('trades').update({status:'accepted'}).eq('id',i);
+ await sb.from('chat').insert({room:S.code,name:'🔄 TRADE ALERT',msg:`${tr.from_team} ⇄ ${tr.to_team} trade accepted!`});
+ await Promise.all(['trades','rooms','room_teams','room_players','chat'].map(ld));
+ toast('🤝 Trade accepted!','ts',2200);
+ render();return true;
+}
 
 // Local Playing XI, Impact Sub, Captain/VC & Star Watchlist persistence (zero DB schema changes)
 function loadXI(c){
@@ -601,7 +651,76 @@ function trd(){const t=myT();if(!t)return 'Pick a team first to propose or recei
  return `<div class=ev>${bdg(x.from_team)} gives <b>${esc(gl||'—')}</b>${+x.give_cash?' +'+cr(x.give_cash):''} ⇄ ${bdg(x.to_team)} gives <b>${esc(rl||'—')}</b>${+x.get_cash?' +'+cr(x.get_cash):''} — <b class="${x.status=='accepted'?'gr':x.status=='rejected'?'':'am'}">${x.status.toUpperCase()}</b>
 ${x.status=='pending'&&x.to_team==t?`<div class=row style="margin-top:6px"><button onclick="rt(${x.id},true)">✅ Accept Trade</button> <button class=s onclick="rt(${x.id},false)">❌ Reject</button></div>`:''}</div>`}).join('')||'<p class=m>No trades yet</p>')}
 
-async function prop(to){sfxClick();const f=S.tf,gp=f.gp||[],rp=f.rp||[];if(await rpc('propose_trade',{c:S.code,to_t:to,gp:gp[0]||null,gc:+f.gc||0,rp:rp[0]||null,rc:+f.rc||0,gps:gp,rps:rp})){S.tf={to,gp:[],rp:[]};alert('Trade proposal sent!');render()}}
+function validateTradePlan(fromT,toT,gp,gc,rp,rc){
+ const r=S.rooms||{};
+ if(!gp.length&&!rp.length&&gc<=0&&rc<=0)return 'Select at least one player or cash amount to trade.';
+ if(gp.some(id=>rp.includes(id)))return 'Cannot select the same player on both sides of a trade.';
+ const fromOwned=new Set(sq(fromT).map(x=>x.pid));
+ const toOwned=new Set(sq(toT).map(x=>x.pid));
+ if(gp.some(id=>!fromOwned.has(id)))return `One or more selected players no longer belong to ${fromT}.`;
+ if(rp.some(id=>!toOwned.has(id)))return `One or more selected players no longer belong to ${toT}.`;
+ const rtFrom=S.room_teams.find(x=>x.team==fromT)||{};
+ const rtTo=S.room_teams.find(x=>x.team==toT)||{};
+ const purseFrom=+(rtFrom.purse??120),purseTo=+(rtTo.purse??120);
+ if(gc>purseFrom)return `${fromT} only has ${cr(purseFrom)} purse left!`;
+ if(rc>purseTo)return `${toT} only has ${cr(purseTo)} purse left!`;
+ if(r.mode!='classic'){
+  const giveOS=gp.filter(id=>S.P[id]?.country&&S.P[id].country!='India').length;
+  const getOS=rp.filter(id=>S.P[id]?.country&&S.P[id].country!='India').length;
+  const cFrom=cnt(fromT),cTo=cnt(toT);
+  const nextFromN=cFrom.n-gp.length+rp.length;
+  const nextToN=cTo.n-rp.length+gp.length;
+  const nextFromOS=cFrom.os-giveOS+getOS;
+  const nextToOS=cTo.os-getOS+giveOS;
+  if(nextFromN>25)return `${fromT} squad would exceed 25 players (${nextFromN}/25)!`;
+  if(nextToN>25)return `${toT} squad would exceed 25 players (${nextToN}/25)!`;
+  if(nextFromOS>8)return `${fromT} overseas limit is 8/8 (${nextFromOS} OS after trade)!`;
+  if(nextToOS>8)return `${toT} overseas limit is 8/8 (${nextToOS} OS after trade)!`;
+ }
+ return '';
+}
+
+async function prop(to){
+ sfxClick();
+ const f=S.tf,t=myT();
+ if(!t)return alert('Pick a team first!');
+ const gp=Array.from(new Set(f.gp||[])),rp=Array.from(new Set(f.rp||[]));
+ const gc=Math.max(0,+(f.gc||0)||0),rc=Math.max(0,+(f.rc||0)||0);
+ const err=validateTradePlan(t,to,gp,gc,rp,rc);
+ if(err)return alert(err);
+
+ let sent=false;
+ try{
+  const{error}=await sb.rpc('propose_trade2',{c:S.code,to_t:to,gp:gp[0]||null,gc,rp:rp[0]||null,rc,gps:gp,rps:rp});
+  if(!error)sent=true;
+ }catch{}
+ if(!sent){
+  try{
+   const{error}=await sb.rpc('propose_trade',{c:S.code,to_t:to,gp:gp[0]||null,gc,rp:rp[0]||null,rc,gps:gp,rps:rp});
+   if(!error)sent=true;
+  }catch{}
+ }
+ if(!sent){
+  try{
+   const{error}=await sb.rpc('propose_trade',{c:S.code,to_t:to,gp:gp[0]||null,gc,rp:rp[0]||null,rc});
+   if(!error)sent=true;
+  }catch{}
+ }
+ if(!sent){
+  const{error}=await sb.from('trades').insert({
+   room:S.code,from_team:t,to_team:to,
+   give_pid:gp[0]||null,get_pid:rp[0]||null,
+   give_pids:gp,get_pids:rp,
+   give_cash:gc,get_cash:rc,status:'pending'
+  });
+  if(error)return alert(error.message);
+  sent=true;
+ }
+ S.tf={to,gp:[],rp:[]};
+ await Promise.all(['trades','room_teams','room_players','chat'].map(ld));
+ toast('📤 Trade proposal sent to '+to+'!','ts',2000);
+ render();
+}
 
 const srvNow=()=>Date.now()+S.off;
 async function fallbackClock(){try{const{data:n}=await withTimeout(sb.rpc('srv_now'),3000);if(n)S.off=Date.parse(n)-Date.now()}catch{}}
