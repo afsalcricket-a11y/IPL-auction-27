@@ -256,9 +256,9 @@ async function enter(c){
  sub();S.ready=true;render();
 }
 function leave(){localStorage.removeItem('room');location.reload()}
-function sub(){const ch=sb.channel('r'+S.code,{config:{presence:{key:S.uid}}});
+function sub(){try{const ch=sb.channel('r'+S.code,{config:{presence:{key:String(S.uid||'anon')}}});
  Object.keys(KEY).forEach(t=>ch.on('postgres_changes',{event:'*',schema:'public',table:t,filter:KEY[t]+'=eq.'+S.code},async()=>{await ld(t);renderSafe()}));
- ch.on('presence',{event:'sync'},()=>{S.on=Object.keys(ch.presenceState());renderSafe()}).subscribe(s=>{if(s=='SUBSCRIBED'){ch.track({t:1});resync()}})}
+ ch.on('presence',{event:'sync'},()=>{S.on=Object.keys(ch.presenceState());renderSafe()}).subscribe(s=>{if(s=='SUBSCRIBED'){ch.track({t:1});resync()}})}catch{}}
 function render(){
  const a=document.activeElement,id=a?.id,v=a?.value,p=a?.selectionStart;
  const mbEl=$('.mb');const scrollTop=mbEl?mbEl.scrollTop:0;
@@ -767,28 +767,67 @@ const mark=e=>{if(e.target&&e.target.closest&&e.target.closest('.mb')){S.sc=Date
 ['scroll','touchstart','touchmove','wheel'].forEach(ev=>document.addEventListener(ev,mark,{capture:true,passive:true}));
 window.addEventListener('online',()=>{syncClock(3);resync()});
 
-(async()=>{try{
+(async()=>{
  const setStep=s=>{const e=$('#ldsub');if(e)e.textContent=s};
- setStep('Signing in…');
- let session=(await withTimeout(sb.auth.getSession(),5000)).data.session;
- if(!session){
-  const{data,error}=await withTimeout(sb.auth.signInAnonymously(),6000);
-  if(error||!data?.session){$('#app').innerHTML='<div class=c><b>Sign-in failed</b><p class=m>'+esc(error?.message||'No session returned')+'</p><button onclick="location.reload()">Retry</button></div>';return}
-  session=data.session;
+ const q=new URLSearchParams(location.search).get('room');
+ if(q)S.cc=q.toUpperCase();
+
+ // Watchdog: never stay stuck on loading screen past 3.5s
+ const bootTimer=setTimeout(()=>{
+  if(!S.bootRendered){S.bootRendered=true;render()}
+ },3500);
+
+ try{
+  setStep('Checking session…');
+  let session=null;
+  try{
+   const sRes=await withTimeout(sb.auth.getSession(),2500);
+   session=sRes?.data?.session||null;
+   if(!session){
+    const aRes=await withTimeout(sb.auth.signInAnonymously(),3000);
+    session=aRes?.data?.session||null;
+   }
+  }catch(authErr){
+   console.warn('Auth fallback:',authErr);
+  }
+  if(session?.user?.id){
+   S.uid=session.user.id;
+  }else{
+   let localUid=localStorage.getItem('uid_v13');
+   if(!localUid){localUid='guest_'+Math.random().toString(36).slice(2,12);localStorage.setItem('uid_v13',localUid)}
+   S.uid=localUid;
+  }
+
+  const c=localStorage.getItem('room');
+  if(c){
+   setStep('Rejoining room '+c+'…');
+   await enter(c);
+  }else{
+   S.bootRendered=true;
+   render();
+  }
+
+  setStep('Loading players…');
+  try{
+   const{data}=await withTimeout(sb.from('players').select().limit(1000),4500);
+   if(data&&data.length){
+    data.forEach(p=>S.P[p.id]=p);
+    if(!S.bootRendered){S.bootRendered=true;render()}else if(S.code){renderSafe()}
+   }
+  }catch{}
+
+  clearTimeout(bootTimer);
+  refOpen(false);
+  fallbackClock().then(()=>syncClock(3));
+  setInterval(()=>syncClock(3),30000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden){syncClock(3);resync()}});
+  requestAnimationFrame(tick);
+ }catch(e){
+  clearTimeout(bootTimer);
+  S.bootRendered=true;
+  render();
+  toast('⚠️ Startup warning: '+esc(e?.message||String(e)),'te',3000);
+  requestAnimationFrame(tick);
  }
- S.uid=session.user.id;
- const q=new URLSearchParams(location.search).get('room');if(q)S.cc=q.toUpperCase();
-
- setStep('Loading players…');
- try{const{data}=await withTimeout(sb.from('players').select().limit(1000),6000);(data||[]).forEach(p=>S.P[p.id]=p)}catch{}
-
- const c=localStorage.getItem('room');
- if(c){setStep('Rejoining room '+c+'…');await enter(c)}else{render()}
-
- refOpen(false);
- fallbackClock().then(()=>syncClock(3));
- setInterval(()=>syncClock(3),30000);
- document.addEventListener('visibilitychange',()=>{if(!document.hidden){syncClock(3);resync()}});
- requestAnimationFrame(tick);
-}catch(e){$('#app').innerHTML='<div class=c><b>Startup Error</b><p class=m>'+esc(e?.message||String(e))+'</p><button onclick="localStorage.removeItem(\'room\');location.reload()">Reset &amp; Retry</button></div>'}})();
+})();
 </script></body></html>
