@@ -1,7 +1,9 @@
+import asyncio
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
@@ -27,6 +29,10 @@ ALLOWED_ORIGINS = [
 sb: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 engine = AuctionEngine(sb)
 
+# Short-lived in-memory auth token cache (5 min) so live bids verify in <1ms instead of waiting on Supabase Auth
+_TOKEN_CACHE: Dict[str, Tuple[str, float]] = {}
+_TOKEN_TTL_SEC = 300.0
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -50,11 +56,21 @@ async def get_current_uid(authorization: Optional[str] = Header(None)) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing Bearer token")
     token = authorization.split(" ", 1)[1].strip()
+    now = time.monotonic()
+
+    cached = _TOKEN_CACHE.get(token)
+    if cached and cached[1] > now:
+        return cached[0]
+
     try:
-        user_resp = sb.auth.get_user(token)
+        user_resp = await asyncio.to_thread(sb.auth.get_user, token)
         if not user_resp or not user_resp.user:
             raise HTTPException(401, "Invalid Supabase session")
-        return str(user_resp.user.id)
+        uid = str(user_resp.user.id)
+        if len(_TOKEN_CACHE) > 500:
+            _TOKEN_CACHE.clear()
+        _TOKEN_CACHE[token] = (uid, now + _TOKEN_TTL_SEC)
+        return uid
     except HTTPException:
         raise
     except Exception:
@@ -73,8 +89,18 @@ async def server_time():
 
 
 @app.post("/rooms/{code}/bid")
-async def bid_endpoint(code: str, uid: str = Depends(get_current_uid)):
-    return await engine.place_bid(code.upper(), uid)
+async def bid_endpoint(
+    code: str,
+    body: Optional[Dict[str, Any]] = Body(default=None),
+    uid: str = Depends(get_current_uid),
+):
+    b = body if isinstance(body, dict) else {}
+    return await engine.place_bid(
+        code.upper(),
+        uid,
+        expected_cur=b.get("cur"),
+        expected_bid=b.get("bid"),
+    )
 
 
 @app.post("/rooms/{code}/rtm")
