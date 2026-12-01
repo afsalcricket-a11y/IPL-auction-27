@@ -62,7 +62,9 @@ class AuctionEngine:
             self._task.cancel()
 
     async def _load_players_cache(self):
-        res = self.sb.table("players").select("*").limit(1000).execute()
+        res = await asyncio.to_thread(
+            lambda: self.sb.table("players").select("*").limit(1000).execute()
+        )
         self._players_cache = {p["id"]: p for p in (res.data or [])}
 
     async def _get_player(self, pid: int) -> Optional[Dict[str, Any]]:
@@ -98,95 +100,96 @@ class AuctionEngine:
         if not self._players_cache:
             await self._load_players_cache()
 
-        # 1. Ensure all 10 teams exist in room_teams with ₹120 Cr
-        rt_res = self.sb.table("room_teams").select("*").eq("room", code).execute()
-        existing_rt = {r["team"]: r for r in (rt_res.data or [])}
-        missing_teams = [
-            {"room": code, "team": t, "purse": 120.0, "rtm": 0 if mode != "m2" else None}
-            for t in ALL_TEAMS
-            if t not in existing_rt
-        ]
-        if missing_teams:
-            self.sb.table("room_teams").insert(missing_teams).execute()
+        def _seed_sync():
+            # 1. Ensure all 10 teams exist in room_teams with ₹120 Cr
+            rt_res = self.sb.table("room_teams").select("*").eq("room", code).execute()
+            existing_rt = {r["team"]: r for r in (rt_res.data or [])}
+            missing_teams = [
+                {"room": code, "team": t, "purse": 120.0, "rtm": 0 if mode != "m2" else None}
+                for t in ALL_TEAMS
+                if t not in existing_rt
+            ]
+            if missing_teams:
+                self.sb.table("room_teams").insert(missing_teams).execute()
 
-        # 2. Gather retained players ONLY in Mode 2
-        retained_by_team: Dict[str, list] = {t: [] for t in ALL_TEAMS}
-        retained_owner_slab: Dict[int, tuple] = {}
-        if mode == "m2":
-            ret_res = (
-                self.sb.table("retention")
-                .select("*")
-                .eq("room", code)
-                .eq("choice", "retain")
-                .order("id")
-                .execute()
-            )
-            for row in ret_res.data or []:
-                tm = row.get("team")
-                pid = row.get("pid")
-                if tm in retained_by_team and pid and len(retained_by_team[tm]) < max_ret:
-                    idx = len(retained_by_team[tm])
-                    slab = slabs[idx] if idx < len(slabs) else slabs[-1]
-                    retained_by_team[tm].append(pid)
-                    retained_owner_slab[pid] = (tm, slab)
+            # 2. Gather retained players ONLY in Mode 2
+            retained_by_team: Dict[str, list] = {t: [] for t in ALL_TEAMS}
+            retained_owner_slab: Dict[int, tuple] = {}
+            if mode == "m2":
+                ret_res = (
+                    self.sb.table("retention")
+                    .select("*")
+                    .eq("room", code)
+                    .eq("choice", "retain")
+                    .order("id")
+                    .execute()
+                )
+                for row in ret_res.data or []:
+                    tm = row.get("team")
+                    pid = row.get("pid")
+                    if tm in retained_by_team and pid and len(retained_by_team[tm]) < max_ret:
+                        idx = len(retained_by_team[tm])
+                        slab = slabs[idx] if idx < len(slabs) else slabs[-1]
+                        retained_by_team[tm].append(pid)
+                        retained_owner_slab[pid] = (tm, slab)
 
-        # 3. Determine target pool of players
-        all_players = list(self._players_cache.values())
-        if mode == "classic":
-            pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
-        else:
-            pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
-
-        # Check existing room_players rows so we insert any missing non-retained players AND mark retained ones sold
-        rp_res = self.sb.table("room_players").select("pid,status").eq("room", code).execute()
-        existing_rp = {r["pid"]: r["status"] for r in (rp_res.data or [])}
-
-        to_insert = []
-        for p in pool_players:
-            pid = p["id"]
-            if pid in retained_owner_slab:
-                owner, slab = retained_owner_slab[pid]
-                if pid not in existing_rp:
-                    to_insert.append({
-                        "room": code,
-                        "pid": pid,
-                        "status": "sold",
-                        "team": owner,
-                        "price": slab,
-                        "sold_at": iso(utc_now()),
-                    })
-                elif existing_rp[pid] == "pending":
-                    self.sb.table("room_players").update({
-                        "status": "sold",
-                        "team": owner,
-                        "price": slab,
-                        "sold_at": iso(utc_now()),
-                    }).eq("room", code).eq("pid", pid).execute()
+            # 3. Determine target pool of players
+            all_players = list(self._players_cache.values())
+            if mode == "classic":
+                pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
             else:
-                # Non-retained player: ensure present in room_players as 'pending'
-                if pid not in existing_rp:
-                    to_insert.append({"room": code, "pid": pid, "status": "pending"})
+                pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
 
-        if to_insert:
-            for i in range(0, len(to_insert), 100):
-                self.sb.table("room_players").insert(to_insert[i : i + 100]).execute()
+            rp_res = self.sb.table("room_players").select("pid,status").eq("room", code).execute()
+            existing_rp = {r["pid"]: r["status"] for r in (rp_res.data or [])}
 
-        # 4. In Mode 1 / Classic (no retention), ensure RTM is 0 so no RTM prompts ever fire
-        if mode != "m2":
-            self.sb.table("room_teams").update({"rtm": 0}).eq("room", code).execute()
+            to_insert = []
+            for p in pool_players:
+                pid = p["id"]
+                if pid in retained_owner_slab:
+                    owner, slab = retained_owner_slab[pid]
+                    if pid not in existing_rp:
+                        to_insert.append({
+                            "room": code,
+                            "pid": pid,
+                            "status": "sold",
+                            "team": owner,
+                            "price": slab,
+                            "sold_at": iso(utc_now()),
+                        })
+                    elif existing_rp[pid] == "pending":
+                        self.sb.table("room_players").update({
+                            "status": "sold",
+                            "team": owner,
+                            "price": slab,
+                            "sold_at": iso(utc_now()),
+                        }).eq("room", code).eq("pid", pid).execute()
+                else:
+                    if pid not in existing_rp:
+                        to_insert.append({"room": code, "pid": pid, "status": "pending"})
 
-        # 5. Apply retention purse deductions & RTM card counts in Mode 2
-        if apply_retentions and mode == "m2":
-            for t in ALL_TEAMS:
-                plist = retained_by_team.get(t, [])
-                cost = sum(slabs[i] for i in range(len(plist)))
-                rtm_cards = max(0, 6 - len(plist))
-                cur_rt = existing_rt.get(t, {})
-                if cur_rt.get("rtm") is None or float(cur_rt.get("purse", 120.0)) == 120.0:
-                    self.sb.table("room_teams").update({
-                        "purse": round(max(0.0, 120.0 - cost), 2),
-                        "rtm": rtm_cards,
-                    }).eq("room", code).eq("team", t).execute()
+            if to_insert:
+                for i in range(0, len(to_insert), 100):
+                    self.sb.table("room_players").insert(to_insert[i : i + 100]).execute()
+
+            # 4. In Mode 1 / Classic (no retention), ensure RTM is 0 so no RTM prompts ever fire
+            if mode != "m2":
+                self.sb.table("room_teams").update({"rtm": 0}).eq("room", code).execute()
+
+            # 5. Apply retention purse deductions & RTM card counts in Mode 2
+            if apply_retentions and mode == "m2":
+                for t in ALL_TEAMS:
+                    plist = retained_by_team.get(t, [])
+                    cost = sum(slabs[i] for i in range(len(plist)))
+                    rtm_cards = max(0, 6 - len(plist))
+                    cur_rt = existing_rt.get(t, {})
+                    if cur_rt.get("rtm") is None or float(cur_rt.get("purse", 120.0)) == 120.0:
+                        self.sb.table("room_teams").update({
+                            "purse": round(max(0.0, 120.0 - cost), 2),
+                            "rtm": rtm_cards,
+                        }).eq("room", code).eq("team", t).execute()
+
+        await asyncio.to_thread(_seed_sync)
 
     def _team_stats(self, code: str, team: str) -> Dict[str, Any]:
         rt_res = (
@@ -252,307 +255,359 @@ class AuctionEngine:
     # -------------------- PUBLIC API ACTIONS --------------------
 
     async def place_bid(self, code: str, uid: str) -> Dict[str, Any]:
+        """
+        Strictly serialized per-room bidding with DB optimistic concurrency guard.
+        - Instant next-bid update without race conditions
+        - Always restarts countdown from full room.bid_sec
+        - Blocks late bids after timer expiry
+        """
         async with self.lock_for(code):
-            room = self._get_room(code)
-            if not room:
-                raise HTTPException(404, "Room not found")
-            if room.get("status") != "live" or not room.get("cur"):
-                raise HTTPException(400, "Bidding is not currently live")
-            if room.get("rtm_on"):
-                raise HTTPException(400, "RTM decision in progress")
-
-            mem_res = (
-                self.sb.table("members")
-                .select("team,removed")
-                .eq("room", code)
-                .eq("uid", uid)
-                .execute()
-            )
-            mem = mem_res.data[0] if mem_res.data else None
-            if not mem or mem.get("removed") or not mem.get("team"):
-                raise HTTPException(403, "Pick a franchise before bidding")
-
-            team = mem["team"]
-            if room.get("bidder") == team:
-                raise HTTPException(400, "Your franchise already holds the highest bid")
-
-            player = await self._get_player(room["cur"])
-            if not player:
-                raise HTTPException(404, "Player not found")
-
-            cur_bid = float(room.get("bid") or 0)
-            base_price = float(player.get("base") or 0.2)
-            new_bid = (
-                round(cur_bid + next_bid_increment(cur_bid), 2)
-                if room.get("bidder")
-                else round(base_price, 2)
-            )
-
-            max_bid = float(room.get("max_bid") or 0)
-            if max_bid > 0 and new_bid > max_bid:
-                raise HTTPException(400, f"Exceeds host max bid cap (₹{max_bid:.2f} Cr)")
-
-            err = self._can_acquire(room, team, player, new_bid)
-            if err:
-                raise HTTPException(400, err)
-
-            bid_sec = int(room.get("bid_sec") or 6)
-            ends_at = utc_now() + timedelta(seconds=bid_sec)
-            upd = (
-                self.sb.table("rooms")
-                .update(
-                    {
-                        "bid": new_bid,
-                        "bidder": team,
-                        "ends_at": iso(ends_at),
-                    }
+            def _exec_bid() -> Dict[str, Any]:
+                mem_res = (
+                    self.sb.table("members")
+                    .select("team,removed")
+                    .eq("room", code)
+                    .eq("uid", uid)
+                    .execute()
                 )
-                .eq("code", code)
-                .eq("cur", room["cur"])
-                .execute()
-            )
-            updated_room = upd.data[0] if upd.data else self._get_room(code)
-            return {
-                "ok": True,
-                "bid": new_bid,
-                "bidder": team,
-                "room": updated_room,
-                "server_ms": int(utc_now().timestamp() * 1000),
-            }
+                mem = mem_res.data[0] if mem_res.data else None
+                if not mem or mem.get("removed") or not mem.get("team"):
+                    raise HTTPException(403, "Pick a franchise before bidding")
+                team = mem["team"]
+
+                # Retry up to 2 times if another process updated the row in the exact same millisecond
+                for _ in range(2):
+                    room = self._get_room(code)
+                    if not room:
+                        raise HTTPException(404, "Room not found")
+                    if room.get("status") != "live" or not room.get("cur"):
+                        raise HTTPException(400, "Bidding is not currently live")
+                    if room.get("rtm_on"):
+                        raise HTTPException(400, "RTM decision in progress")
+
+                    now = utc_now()
+                    ends_at_cur = parse_ts(room.get("ends_at"))
+                    if ends_at_cur and now >= ends_at_cur:
+                        raise HTTPException(400, "Time expired — hammer down!")
+
+                    prev_bidder = room.get("bidder")
+                    if prev_bidder == team:
+                        raise HTTPException(400, "Your franchise already holds the highest bid")
+
+                    player = self._players_cache.get(room["cur"])
+                    if not player:
+                        res = self.sb.table("players").select("*").limit(1000).execute()
+                        self._players_cache = {p["id"]: p for p in (res.data or [])}
+                        player = self._players_cache.get(room["cur"])
+                    if not player:
+                        raise HTTPException(404, "Player not found")
+
+                    cur_bid = float(room.get("bid") or 0)
+                    base_price = float(player.get("base") or 0.2)
+                    new_bid = (
+                        round(cur_bid + next_bid_increment(cur_bid), 2)
+                        if prev_bidder
+                        else round(base_price, 2)
+                    )
+
+                    max_bid = float(room.get("max_bid") or 0)
+                    if max_bid > 0 and new_bid > max_bid:
+                        raise HTTPException(400, f"Exceeds host max bid cap (₹{max_bid:.2f} Cr)")
+
+                    err = self._can_acquire(room, team, player, new_bid)
+                    if err:
+                        raise HTTPException(400, err)
+
+                    bid_sec = max(3, min(30, int(room.get("bid_sec") or 6)))
+                    stamp_now = utc_now()
+                    new_ends_at = stamp_now + timedelta(seconds=bid_sec)
+
+                    q = (
+                        self.sb.table("rooms")
+                        .update(
+                            {
+                                "bid": new_bid,
+                                "bidder": team,
+                                "ends_at": iso(new_ends_at),
+                                "left_ms": None,
+                            }
+                        )
+                        .eq("code", code)
+                        .eq("cur", room["cur"])
+                        .eq("status", "live")
+                        .eq("rtm_on", False)
+                    )
+                    if prev_bidder is None:
+                        q = q.is_("bidder", "null")
+                    else:
+                        q = q.eq("bidder", prev_bidder).eq("bid", room.get("bid"))
+
+                    upd = q.execute()
+                    if upd.data:
+                        return {
+                            "ok": True,
+                            "bid": new_bid,
+                            "bidder": team,
+                            "room": upd.data[0],
+                            "server_ms": int(stamp_now.timestamp() * 1000),
+                        }
+
+                raise HTTPException(409, "Bid updated by another team — tap again")
+
+            return await asyncio.to_thread(_exec_bid)
 
     async def handle_rtm(
         self, code: str, uid: str, action: str, amt: Optional[float], match: Optional[bool]
     ) -> Dict[str, Any]:
         async with self.lock_for(code):
-            room = self._get_room(code)
-            if not room or not room.get("rtm_on") or not room.get("cur"):
-                raise HTTPException(400, "No active RTM window")
+            def _exec_rtm() -> Dict[str, Any]:
+                room = self._get_room(code)
+                if not room or not room.get("rtm_on") or not room.get("cur"):
+                    raise HTTPException(400, "No active RTM window")
 
-            mem_res = (
-                self.sb.table("members")
-                .select("team,removed")
-                .eq("room", code)
-                .eq("uid", uid)
-                .execute()
-            )
-            mem = mem_res.data[0] if mem_res.data else None
-            team = mem["team"] if mem and not mem.get("removed") else None
-            if not team:
-                raise HTTPException(403, "No active franchise")
+                mem_res = (
+                    self.sb.table("members")
+                    .select("team,removed")
+                    .eq("room", code)
+                    .eq("uid", uid)
+                    .execute()
+                )
+                mem = mem_res.data[0] if mem_res.data else None
+                team = mem["team"] if mem and not mem.get("removed") else None
+                if not team:
+                    raise HTTPException(403, "No active franchise")
 
-            stage = int(room.get("rtm_stage") or 1)
-            cur_bid = float(room.get("bid") or 0)
-            player = await self._get_player(room["cur"])
+                stage = int(room.get("rtm_stage") or 1)
+                cur_bid = float(room.get("bid") or 0)
+                player = self._players_cache.get(room["cur"])
+                if not player:
+                    raise HTTPException(404, "Player not found")
 
-            if stage == 1:
-                if team != room.get("rtm_team"):
-                    raise HTTPException(403, f"Only {room.get('rtm_team')} can act in RTM Stage 1")
-                if action == "respond" and match is False:
-                    await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
-                elif action == "raise":
-                    if amt is None or round(amt, 2) < cur_bid:
-                        raise HTTPException(400, f"RTM counter-offer must be at least ₹{cur_bid:.2f} Cr")
-                    raised = round(amt, 2)
-                    err = self._can_acquire(room, team, player, raised)
-                    if err:
-                        raise HTTPException(400, err)
-                    ends_at = utc_now() + timedelta(seconds=7)
-                    self.sb.table("rooms").update(
-                        {
-                            "bid": raised,
-                            "rtm_stage": 2,
-                            "ends_at": iso(ends_at),
-                        }
-                    ).eq("code", code).execute()
+                if stage == 1:
+                    if team != room.get("rtm_team"):
+                        raise HTTPException(403, f"Only {room.get('rtm_team')} can act in RTM Stage 1")
+                    if action == "respond" and match is False:
+                        self._finalize_sale_sync(room, player, room["bidder"], cur_bid, use_rtm=False)
+                    elif action == "raise":
+                        if amt is None or round(amt, 2) < cur_bid:
+                            raise HTTPException(400, f"RTM counter-offer must be at least ₹{cur_bid:.2f} Cr")
+                        raised = round(amt, 2)
+                        err = self._can_acquire(room, team, player, raised)
+                        if err:
+                            raise HTTPException(400, err)
+                        now = utc_now()
+                        ends_at = now + timedelta(seconds=7)
+                        self.sb.table("rooms").update(
+                            {
+                                "bid": raised,
+                                "rtm_stage": 2,
+                                "ends_at": iso(ends_at),
+                            }
+                        ).eq("code", code).eq("cur", room["cur"]).execute()
+                    else:
+                        raise HTTPException(400, "Invalid RTM Stage 1 action")
+
+                elif stage == 2:
+                    if team != room.get("bidder"):
+                        raise HTTPException(403, f"Only {room.get('bidder')} can decide in RTM Stage 2")
+                    if action == "respond" and match is True:
+                        err = self._can_acquire(room, team, player, cur_bid)
+                        if err:
+                            raise HTTPException(400, err)
+                        self._finalize_sale_sync(room, player, room["bidder"], cur_bid, use_rtm=False)
+                    elif action == "respond" and match is False:
+                        self._finalize_sale_sync(room, player, room["rtm_team"], cur_bid, use_rtm=True)
+                    else:
+                        raise HTTPException(400, "Invalid RTM Stage 2 action")
                 else:
-                    raise HTTPException(400, "Invalid RTM Stage 1 action")
+                    raise HTTPException(400, "Invalid RTM state")
 
-            elif stage == 2:
-                if team != room.get("bidder"):
-                    raise HTTPException(403, f"Only {room.get('bidder')} can decide in RTM Stage 2")
-                if action == "respond" and match is True:
-                    err = self._can_acquire(room, team, player, cur_bid)
-                    if err:
-                        raise HTTPException(400, err)
-                    await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
-                elif action == "respond" and match is False:
-                    await self._finalize_sale(room, player, room["rtm_team"], cur_bid, use_rtm=True)
-                else:
-                    raise HTTPException(400, "Invalid RTM Stage 2 action")
-            else:
-                raise HTTPException(400, "Invalid RTM state")
+                return {
+                    "ok": True,
+                    "room": self._get_room(code),
+                    "server_ms": int(utc_now().timestamp() * 1000),
+                }
 
-            return {
-                "ok": True,
-                "room": self._get_room(code),
-                "server_ms": int(utc_now().timestamp() * 1000),
-            }
+            return await asyncio.to_thread(_exec_rtm)
 
     async def host_control(self, code: str, uid: str, act: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         async with self.lock_for(code):
-            room = self._get_room(code)
+            room = await asyncio.to_thread(self._get_room, code)
             if not room:
                 raise HTTPException(404, "Room not found")
             if str(room.get("admin")) != str(uid):
                 raise HTTPException(403, "Only the room host can perform this action")
 
-            now = utc_now()
             if act in ("start", "finish_retention"):
                 mode = (room.get("mode") or "m1").strip().lower()
                 apply_ret = mode == "m2" and (act == "finish_retention" or room.get("phase") == "retention")
                 await self._ensure_room_seeded(room, apply_retentions=apply_ret)
-                sec = int(room.get("bid_sec") or 6)
-                self.sb.table("rooms").update(
-                    {
-                        "status": "live",
-                        "phase": "auction",
-                        "late_join": True,
-                        "rtm_on": False,
-                        "bid_sec": sec,
-                        "cur": None,
-                        "next_at": iso(now),
-                    }
-                ).eq("code", code).execute()
-                await self._advance_next_lot(self._get_room(code), extra_sec=0.3)
 
-            elif act == "settings" and payload:
-                upd_fields: Dict[str, Any] = {}
-                if "bid_sec" in payload:
-                    new_sec = max(3, min(30, int(payload["bid_sec"])))
-                    upd_fields["bid_sec"] = new_sec
-                    if room.get("status") == "live" and room.get("cur"):
-                        upd_fields["ends_at"] = iso(now + timedelta(seconds=new_sec))
-                if "max_bid" in payload:
-                    upd_fields["max_bid"] = float(payload["max_bid"] or 0)
-                if "ret_plan" in payload and payload["ret_plan"] in RET_PLANS:
-                    upd_fields["ret_plan"] = payload["ret_plan"]
-                if "late_join" in payload:
-                    upd_fields["late_join"] = bool(payload["late_join"])
-                if "spectators" in payload:
-                    upd_fields["spectators"] = bool(payload["spectators"])
-                if "ret_visible" in payload:
-                    upd_fields["ret_visible"] = bool(payload["ret_visible"])
-                if "listed" in payload:
-                    upd_fields["listed"] = bool(payload["listed"])
-                if upd_fields:
-                    try:
-                        self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
-                    except Exception:
-                        upd_fields.pop("ret_plan", None)
-                        if upd_fields:
+            def _exec_ctrl() -> Dict[str, Any]:
+                r = self._get_room(code)
+                now = utc_now()
+                if act in ("start", "finish_retention"):
+                    sec = max(3, min(30, int(r.get("bid_sec") or 6)))
+                    self.sb.table("rooms").update(
+                        {
+                            "status": "live",
+                            "phase": "auction",
+                            "late_join": True,
+                            "rtm_on": False,
+                            "bid_sec": sec,
+                            "cur": None,
+                            "next_at": iso(now),
+                        }
+                    ).eq("code", code).execute()
+                    self._advance_next_lot_sync(self._get_room(code), extra_sec=0.2)
+
+                elif act == "settings" and payload:
+                    upd_fields: Dict[str, Any] = {}
+                    if "bid_sec" in payload:
+                        new_sec = max(3, min(30, int(payload["bid_sec"])))
+                        upd_fields["bid_sec"] = new_sec
+                        if r.get("status") == "live" and r.get("cur"):
+                            upd_fields["ends_at"] = iso(now + timedelta(seconds=new_sec))
+                    if "max_bid" in payload:
+                        upd_fields["max_bid"] = float(payload["max_bid"] or 0)
+                    if "ret_plan" in payload and payload["ret_plan"] in RET_PLANS:
+                        upd_fields["ret_plan"] = payload["ret_plan"]
+                    if "late_join" in payload:
+                        upd_fields["late_join"] = bool(payload["late_join"])
+                    if "spectators" in payload:
+                        upd_fields["spectators"] = bool(payload["spectators"])
+                    if "ret_visible" in payload:
+                        upd_fields["ret_visible"] = bool(payload["ret_visible"])
+                    if "listed" in payload:
+                        upd_fields["listed"] = bool(payload["listed"])
+                    if upd_fields:
+                        try:
                             self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
+                        except Exception:
+                            upd_fields.pop("ret_plan", None)
+                            if upd_fields:
+                                self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
 
-            elif act == "pause" and room.get("status") == "live":
-                ends_at = parse_ts(room.get("ends_at"))
-                left_ms = max(1000, int((ends_at - now).total_seconds() * 1000)) if ends_at else 5000
-                self.sb.table("rooms").update(
-                    {"status": "paused", "left_ms": left_ms}
-                ).eq("code", code).execute()
+                elif act == "pause" and r.get("status") == "live":
+                    ends_at = parse_ts(r.get("ends_at"))
+                    left_ms = max(1000, int((ends_at - now).total_seconds() * 1000)) if ends_at else 5000
+                    self.sb.table("rooms").update(
+                        {"status": "paused", "left_ms": left_ms}
+                    ).eq("code", code).execute()
 
-            elif act == "resume" and room.get("status") == "paused":
-                left_ms = int(room.get("left_ms") or 5000)
-                ends_at = now + timedelta(milliseconds=left_ms)
-                self.sb.table("rooms").update(
-                    {"status": "live", "ends_at": iso(ends_at), "left_ms": None}
-                ).eq("code", code).execute()
+                elif act == "resume" and r.get("status") == "paused":
+                    left_ms = int(r.get("left_ms") or 5000)
+                    ends_at = now + timedelta(milliseconds=left_ms)
+                    self.sb.table("rooms").update(
+                        {"status": "live", "ends_at": iso(ends_at), "left_ms": None}
+                    ).eq("code", code).execute()
 
-            elif act == "skip" and room.get("cur"):
-                player = await self._get_player(room["cur"])
-                await self._mark_unsold(room, player)
+                elif act == "skip" and r.get("cur"):
+                    player = self._players_cache.get(r["cur"])
+                    if player:
+                        self._mark_unsold_sync(r, player)
 
-            elif act == "end":
-                self.sb.table("rooms").update(
-                    {"status": "ended", "cur": None, "rtm_on": False}
-                ).eq("code", code).execute()
+                elif act == "end":
+                    self.sb.table("rooms").update(
+                        {"status": "ended", "cur": None, "rtm_on": False}
+                    ).eq("code", code).execute()
 
-            return {
-                "ok": True,
-                "room": self._get_room(code),
-                "server_ms": int(utc_now().timestamp() * 1000),
-            }
+                return {
+                    "ok": True,
+                    "room": self._get_room(code),
+                    "server_ms": int(utc_now().timestamp() * 1000),
+                }
+
+            return await asyncio.to_thread(_exec_ctrl)
 
     # -------------------- BACKGROUND ENGINE LOOP --------------------
 
     async def _loop(self):
         while True:
             try:
-                res = (
-                    self.sb.table("rooms")
-                    .select("*")
-                    .eq("status", "live")
-                    .neq("phase", "retention")
-                    .execute()
+                res = await asyncio.to_thread(
+                    lambda: (
+                        self.sb.table("rooms")
+                        .select("code")
+                        .eq("status", "live")
+                        .neq("phase", "retention")
+                        .execute()
+                    )
                 )
-                for room in res.data or []:
-                    await self._tick_room(room["code"])
+                for row in res.data or []:
+                    await self._tick_room(row["code"])
             except Exception as exc:
                 logger.exception("Auction loop error: %s", exc)
             await asyncio.sleep(0.08)
 
     async def _tick_room(self, code: str):
         async with self.lock_for(code):
-            room = self._get_room(code)
-            if not room or room.get("status") != "live" or room.get("phase") == "retention":
-                return
+            def _tick_sync():
+                room = self._get_room(code)
+                if not room or room.get("status") != "live" or room.get("phase") == "retention":
+                    return
 
-            now = utc_now()
-            cur_pid = room.get("cur")
+                now = utc_now()
+                cur_pid = room.get("cur")
 
-            if not cur_pid:
-                target = parse_ts(room.get("next_at")) or parse_ts(room.get("res_until"))
-                if not target or now >= target:
-                    await self._advance_next_lot(room)
-                return
+                if not cur_pid:
+                    target = parse_ts(room.get("next_at")) or parse_ts(room.get("res_until"))
+                    if not target or now >= target:
+                        self._advance_next_lot_sync(room)
+                    return
 
-            # If the current player was just retained mid-auction (status != 'pending'), immediately remove from block & advance!
-            rp_cur = (
-                self.sb.table("room_players")
-                .select("status")
-                .eq("room", code)
-                .eq("pid", cur_pid)
-                .execute()
-            )
-            if rp_cur.data and rp_cur.data[0].get("status") != "pending":
-                await self._advance_next_lot(room)
-                return
+                # If current player was retained mid-auction (status != 'pending'), clear & advance immediately
+                rp_cur = (
+                    self.sb.table("room_players")
+                    .select("status")
+                    .eq("room", code)
+                    .eq("pid", cur_pid)
+                    .execute()
+                )
+                if rp_cur.data and rp_cur.data[0].get("status") != "pending":
+                    self.sb.table("rooms").update({"cur": None}).eq("code", code).eq("cur", cur_pid).execute()
+                    self._advance_next_lot_sync(self._get_room(code))
+                    return
 
-            player = await self._get_player(cur_pid)
-            if not player:
-                await self._advance_next_lot(room)
-                return
+                player = self._players_cache.get(cur_pid)
+                if not player:
+                    self.sb.table("rooms").update({"cur": None}).eq("code", code).eq("cur", cur_pid).execute()
+                    self._advance_next_lot_sync(self._get_room(code))
+                    return
 
-            ends_at = parse_ts(room.get("ends_at"))
-            if not ends_at:
-                return
+                ends_at = parse_ts(room.get("ends_at"))
+                if not ends_at:
+                    return
 
-            if now >= ends_at:
-                if room.get("rtm_on"):
-                    stage = int(room.get("rtm_stage") or 1)
-                    cur_bid = float(room.get("bid") or 0)
-                    if stage == 1:
-                        await self._finalize_sale(room, player, room["bidder"], cur_bid, use_rtm=False)
+                if now >= ends_at:
+                    if room.get("rtm_on"):
+                        stage = int(room.get("rtm_stage") or 1)
+                        cur_bid = float(room.get("bid") or 0)
+                        if stage == 1:
+                            self._finalize_sale_sync(room, player, room["bidder"], cur_bid, use_rtm=False)
+                        else:
+                            self._finalize_sale_sync(room, player, room["rtm_team"], cur_bid, use_rtm=True)
                     else:
-                        await self._finalize_sale(room, player, room["rtm_team"], cur_bid, use_rtm=True)
-                else:
-                    if not room.get("bidder"):
-                        await self._mark_unsold(room, player)
-                    else:
-                        await self._handle_hammer_down(room, player)
-                return
+                        if not room.get("bidder"):
+                            self._mark_unsold_sync(room, player)
+                        else:
+                            self._handle_hammer_down_sync(room, player)
+                    return
 
-            if (self.ai_enabled or room.get("ai_enabled")) and not room.get("rtm_on"):
-                remaining_s = (ends_at - now).total_seconds()
-                bid_sec = int(room.get("bid_sec") or 6)
-                if 0.8 <= remaining_s <= max(1.2, bid_sec - 1.0) and random.random() < 0.18:
-                    await self._try_ai_bid(room, player)
+                if (self.ai_enabled or room.get("ai_enabled")) and not room.get("rtm_on"):
+                    remaining_s = (ends_at - now).total_seconds()
+                    bid_sec = int(room.get("bid_sec") or 6)
+                    if 0.8 <= remaining_s <= max(1.2, bid_sec - 1.0) and random.random() < 0.18:
+                        self._try_ai_bid_sync(room, player)
 
-    async def _handle_hammer_down(self, room: Dict[str, Any], player: Dict[str, Any]):
+            await asyncio.to_thread(_tick_sync)
+
+    def _handle_hammer_down_sync(self, room: Dict[str, Any], player: Dict[str, Any]):
         bidder = room["bidder"]
         cur_bid = float(room["bid"])
         orig_team = player.get("team26") or player.get("cur_team")
         active = self._active_teams(room["code"])
 
-        # RTM ONLY applies in Mode 2 (m2) AND when orig_team is an active player in the room
         if (
             (room.get("mode") or "").strip().lower() == "m2"
             and orig_team
@@ -571,10 +626,10 @@ class AuctionEngine:
                         "rtm_orig_bid": cur_bid,
                         "ends_at": iso(ends_at),
                     }
-                ).eq("code", room["code"]).execute()
+                ).eq("code", room["code"]).eq("cur", player["id"]).execute()
                 return
 
-        await self._finalize_sale(room, player, bidder, cur_bid, use_rtm=False)
+        self._finalize_sale_sync(room, player, bidder, cur_bid, use_rtm=False)
 
     def _is_set_done(self, code: str, player: Dict[str, Any]) -> bool:
         set_order = player.get("set_order") or 1
@@ -592,7 +647,7 @@ class AuctionEngine:
                 return False
         return True
 
-    async def _finalize_sale(
+    def _finalize_sale_sync(
         self,
         room: Dict[str, Any],
         player: Dict[str, Any],
@@ -600,6 +655,7 @@ class AuctionEngine:
         price: float,
         use_rtm: bool,
     ):
+        # Idempotent: commit_lot_sale only commits when room_players.status == 'pending'
         set_done = self._is_set_done(room["code"], player)
         self.sb.rpc(
             "commit_lot_sale",
@@ -613,15 +669,23 @@ class AuctionEngine:
             },
         ).execute()
 
-    async def _mark_unsold(self, room: Dict[str, Any], player: Dict[str, Any]):
+    def _mark_unsold_sync(self, room: Dict[str, Any], player: Dict[str, Any]):
         code = room["code"]
         now = utc_now()
         set_done = self._is_set_done(code, player)
-        wait = timedelta(seconds=0.8)
+        wait = timedelta(seconds=0.9)
 
-        self.sb.table("room_players").update({"status": "unsold"}).eq("room", code).eq(
-            "pid", player["id"]
-        ).execute()
+        # Idempotent guard: only mark unsold if player is still 'pending'
+        upd_rp = (
+            self.sb.table("room_players")
+            .update({"status": "unsold"})
+            .eq("room", code)
+            .eq("pid", player["id"])
+            .eq("status", "pending")
+            .execute()
+        )
+        if not upd_rp.data:
+            return
 
         self.sb.table("rooms").update(
             {
@@ -639,9 +703,11 @@ class AuctionEngine:
                 "res_until": iso(now + wait),
                 "next_at": iso(now + wait),
             }
-        ).eq("code", code).execute()
+        ).eq("code", code).eq("cur", player["id"]).execute()
 
-    async def _advance_next_lot(self, room: Dict[str, Any], extra_sec: float = 0.0):
+    def _advance_next_lot_sync(self, room: Optional[Dict[str, Any]], extra_sec: float = 0.0):
+        if not room:
+            return
         code = room["code"]
         pend_res = (
             self.sb.table("room_players")
@@ -658,7 +724,8 @@ class AuctionEngine:
             return
 
         if not self._players_cache:
-            await self._load_players_cache()
+            res = self.sb.table("players").select("*").limit(1000).execute()
+            self._players_cache = {p["id"]: p for p in (res.data or [])}
 
         candidates = [
             self._players_cache[pid] for pid in pending_pids if pid in self._players_cache
@@ -685,9 +752,9 @@ class AuctionEngine:
                 "next_at": None,
                 "ends_at": iso(ends_at),
             }
-        ).eq("code", code).execute()
+        ).eq("code", code).is_("cur", "null").execute()
 
-    async def _try_ai_bid(self, room: Dict[str, Any], player: Dict[str, Any]):
+    def _try_ai_bid_sync(self, room: Dict[str, Any], player: Dict[str, Any]):
         code = room["code"]
         human_teams = self._active_teams(code)
         ai_teams = [t for t in ALL_TEAMS if t not in human_teams and t != room.get("bidder")]
@@ -712,12 +779,24 @@ class AuctionEngine:
         random.shuffle(ai_teams)
         for team in ai_teams:
             if self._can_acquire(room, team, player, new_bid) is None:
-                bid_sec = int(room.get("bid_sec") or 6)
-                self.sb.table("rooms").update(
-                    {
-                        "bid": new_bid,
-                        "bidder": team,
-                        "ends_at": iso(utc_now() + timedelta(seconds=bid_sec)),
-                    }
-                ).eq("code", code).execute()
+                bid_sec = max(3, min(30, int(room.get("bid_sec") or 6)))
+                q = (
+                    self.sb.table("rooms")
+                    .update(
+                        {
+                            "bid": new_bid,
+                            "bidder": team,
+                            "ends_at": iso(utc_now() + timedelta(seconds=bid_sec)),
+                        }
+                    )
+                    .eq("code", code)
+                    .eq("cur", room["cur"])
+                    .eq("status", "live")
+                    .eq("rtm_on", False)
+                )
+                if room.get("bidder") is None:
+                    q = q.is_("bidder", "null")
+                else:
+                    q = q.eq("bidder", room["bidder"]).eq("bid", room.get("bid"))
+                q.execute()
                 break
