@@ -34,7 +34,8 @@ button:disabled{opacity:.42;cursor:not-allowed}
 @keyframes t3{0%,100%{transform:scale(1);box-shadow:0 0 0 0 #dc143c88}50%{transform:scale(1.08);box-shadow:0 0 16px 4px #dc143ccc}}
 .bb{flex:1;padding:17px 16px;font-size:19px;background:linear-gradient(135deg,#10b981,#059669);color:#021810;border-radius:12px;box-shadow:0 5px 18px rgba(16,185,129,.35),inset 0 1px 0 rgba(255,255,255,.3);user-select:none;letter-spacing:.3px}.bb.s{background:#12234d;color:#fff;border:1px solid rgba(148,163,184,.28);box-shadow:none}.bb.busy{background:#047857;color:#ecfdf5}
 .ban{text-align:center;padding:18px 12px;position:relative;overflow:hidden}
-.stamp{display:inline-block;padding:4px 16px;border:3px solid #34d399;border-radius:10px;animation:stampIn .35s cubic-bezier(.18,.89,.32,1.28);text-shadow:0 2px 12px rgba(16,185,129,.45)}
+.stamp{display:inline-block;padding:4px 16px;border:3px solid #34d399;border-radius:10px;transform:rotate(-2deg);text-shadow:0 2px 12px rgba(16,185,129,.45)}
+.stamp.anim{animation:stampIn .35s cubic-bezier(.18,.89,.32,1.28)}
 .stamp.un{border-color:#ef4444;color:#f87171;text-shadow:0 2px 12px rgba(239,68,68,.45)}
 @keyframes stampIn{0%{transform:scale(1.9) rotate(-8deg);opacity:0}100%{transform:scale(1) rotate(-2deg);opacity:1}}
 .pl{display:flex;gap:8px;align-items:center;background:#101f44;border:1px solid rgba(148,163,184,.12);border-radius:10px;padding:8px 10px;margin:5px 0}
@@ -157,7 +158,7 @@ const RET_PLANS={
 const activePlan=()=>RET_PLANS[S.rooms?.ret_plan||S.rp||'18_14_11_18_14_8']||RET_PLANS['18_14_11_18_14_8'];
 const activeSlabs=()=>activePlan().slabs;
 
-const S={code:null,uid:null,rooms:null,members:[],room_teams:[],open:[],room_players:[],trades:[],chat:[],retention:[],ret_lock:[],P:{},on:[],tab:'chat',feedF:'all',ev:[],ex:{},mt:'up',snd:localStorage.getItem('snd')!=='0',tf:{gp:[],rp:[]},acc:[],off:0,trBanner:null,bidding:false,bidSince:0,lastKey:'',lastShownMs:0,lastPull:0,rp:'18_14_11_18_14_8',xi:{},imp:{},cap:{},vc:{},wl:[],showTracker:false,showCmp:false,cmpA:'CSK',cmpB:'MI',seenChat:0,seenFeed:0,bootRendered:false,gifOpen:false,gifUrl:'',theme:localStorage.getItem('ipl_theme')||'ipl',wmax:{},lotBids:0,sim:null,showSim:false,seenRes:new Set(),seenBids:new Set(),seenRtm:new Set(),clockSynced:false};
+const S={code:null,uid:null,rooms:null,members:[],room_teams:[],open:[],room_players:[],trades:[],chat:[],retention:[],ret_lock:[],P:{},on:[],tab:'chat',feedF:'all',ev:[],ex:{},mt:'up',snd:localStorage.getItem('snd')!=='0',tf:{gp:[],rp:[]},acc:[],off:0,trBanner:null,bidding:false,bidSince:0,lastKey:'',lastShownMs:0,lastPull:0,rp:'18_14_11_18_14_8',xi:{},imp:{},cap:{},vc:{},wl:[],showTracker:false,showCmp:false,cmpA:'CSK',cmpB:'MI',seenChat:0,seenFeed:0,bootRendered:false,gifOpen:false,gifUrl:'',theme:localStorage.getItem('ipl_theme')||'ipl',wmax:{},lotBids:0,sim:null,showSim:false,seenRes:new Set(),seenBids:new Set(),seenRtm:new Set(),clockSynced:false,optBid:null,stampedRes:''};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const cr=n=>'₹'+(+n).toFixed(2)+' Cr',inc=b=>b<1?.05:b<2?.1:b<5?.2:.25;
 const me=()=>S.members.find(m=>m.uid==S.uid),myT=()=>me()?.team,isAdmin=()=>S.rooms?.admin==S.uid;
@@ -400,20 +401,51 @@ function rateTeam(t){
 }
 
 async function bid(){
- if(S.bidding&&(Date.now()-S.bidSince)<1200)return;
- sfxClick();
+ const r=S.rooms,p=r&&S.P[r.cur],my=myT();
+ if(!r||!p||!my||r.status!='live'||r.rtm_on||r.bidder==my)return;
+ if(S.bidding&&(Date.now()-S.bidSince)<900)return;
+ const nb=r.bidder?+(+r.bid+inc(+r.bid)).toFixed(2):+p.base;
+ const prevRoom={...r};
+ const sec=+(r.bid_sec||6);
+ const optEnds=new Date(srvNow()+sec*1000).toISOString();
+
+ // 0ms instant visual + audio feedback for the clicking team
  S.bidding=true;S.bidSince=Date.now();
- const btn=$('#bidbtn');
- if(btn){btn.classList.add('busy');btn.textContent='⏳ Bidding…'}
- try{await api('bid')}finally{S.bidding=false;renderSafe()}
+ S.optBid={cur:r.cur,team:my,bid:nb,prevRoom};
+ S.lastKey='';S.lastShownMs=sec*1000;
+ S.rooms={...r,bid:nb,bidder:my,ends_at:optEnds};
+ const bKey=r.cur+'|'+my+'|'+nb.toFixed(2);
+ S.seenBids.add(bKey);
+ S.lotBids=(S.lotBids||0)+1;
+ S.ev.push({t:Date.now(),id:'b_'+bKey,k:'bid',m:`🔨 ${bdg(my)} bid <b class=gr>${cr(nb)}</b> for <b>${esc(p.name)}</b>`});
+ sfxBid();
+ renderSafe();
+
+ try{
+  const ok=await api('bid',{cur:r.cur,bid:nb});
+  if(!ok&&S.optBid&&S.optBid.cur==r.cur&&S.optBid.team==my&&S.optBid.bid==nb){
+   // Another team won first (409) or bid rejected: roll back optimistic state cleanly
+   S.seenBids.delete(bKey);
+   S.ev=S.ev.filter(x=>x.id!=='b_'+bKey);
+   S.optBid=null;
+   if(S.rooms&&S.rooms.cur==r.cur&&S.rooms.bidder==my&&+S.rooms.bid==nb){
+    S.rooms=prevRoom;
+    ld('rooms').then(()=>renderSafe(),()=>{});
+   }
+  }
+ }finally{
+  S.optBid=null;
+  S.bidding=false;
+  renderSafe();
+ }
 }
 
 async function enter(c){
- S.code=c;S.ready=false;S.seenRes=new Set();S.seenBids=new Set();S.seenRtm=new Set();
+ S.code=c;S.ready=false;S.seenRes=new Set();S.seenBids=new Set();S.seenRtm=new Set();S.optBid=null;S.stampedRes='';
  localStorage.setItem('room',c);loadXI(c);
  try{await withTimeout(Promise.all(Object.keys(KEY).map(ld)),6000)}catch{}
  if(!S.rooms){localStorage.removeItem('room');S.code=null;S.bootRendered=true;render();return}
- if(!S.rooms.cur&&S.rooms.res_kind&&S.rooms.res_pid){S.seenRes.add(S.rooms.res_kind+'|'+S.rooms.res_pid)}
+ if(!S.rooms.cur&&S.rooms.res_kind&&S.rooms.res_pid){S.seenRes.add(String(S.rooms.res_pid));S.stampedRes=S.rooms.res_kind+'|'+S.rooms.res_pid}
  if(S.rooms.cur&&S.rooms.bidder){S.seenBids.add(S.rooms.cur+'|'+S.rooms.bidder+'|'+(+S.rooms.bid).toFixed(2))}
  sub();S.ready=true;S.bootRendered=true;render();
 }
@@ -475,8 +507,10 @@ async function go(){
   return rpc('start_retention',{c:S.code});
  }
  toast('⚡ Starting auction…','ts',2000);
- try{await sb.rpc('start_direct_auction',{c:S.code})}catch{}
- await api('control',{act:'start'});
+ const ok=await api('control',{act:'start'});
+ if(!ok){
+  try{await sb.rpc('start_direct_auction',{c:S.code});await ld('rooms');renderSafe()}catch{}
+ }
 }
 
 async function startMegaAuction(){
@@ -554,34 +588,57 @@ const pill=(t,c)=>`<span class=pill style="background:${c}22;color:${c};border:1
 const rpl=p=>{const r=ROLE[p.role]||['PLAYER','#64748b'];return pill(r[0],r[1])+(p.country!='India'?pill('✈️ OS','#8b5cf6'):pill('🇮🇳 IND','#10b981'))};
 
 function confetti(){const d=document.createElement('div');d.className='cf';d.innerHTML=Array.from({length:36},(_,i)=>`<i style="left:${Math.random()*100}%;background:${['#10b981','#f59e0b','#8b5cf6','#3b82f6','#ef4444'][i%5]};animation-delay:${Math.random()*.4}s"></i>`).join('');document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
-// Monotonic room state applier: prevents race overwrites, resets timer cleanly on every bid, and blocks duplicate SOLD/UNSOLD replays
-function applyRoom(nw,serverMs,source){
+// Monotonic room state applier: prevents race overwrites, supports 0ms optimistic bids, resets timer cleanly, and blocks duplicate SOLD/UNSOLD replays
+function applyRoom(nw,serverMs,source,force){
  if(!nw)return false;
  const old=S.rooms;
+
+ // If an authoritative server update arrives while our optimistic bid is in flight:
+ // allow a rival team who won the same or higher price to override our optimistic state immediately!
+ const opt=S.optBid;
+ const rivalOverride=Boolean(opt&&nw.cur==opt.cur&&nw.bidder&&nw.bidder!=opt.team&&+nw.bid>=+opt.bid);
+ if(rivalOverride){
+  const obKey=opt.cur+'|'+opt.team+'|'+opt.bid.toFixed(2);
+  S.seenBids.delete(obKey);
+  S.ev=S.ev.filter(x=>x.id!=='b_'+obKey);
+  S.optBid=null;
+ }
+
  // Reject stale/out-of-order room snapshots while auction is live
- if(old&&old.code==nw.code&&old.status=='live'&&nw.status=='live'&&old.phase==nw.phase){
+ if(old&&!force&&!rivalOverride&&old.code==nw.code&&old.status=='live'&&nw.status=='live'&&old.phase==nw.phase){
   // 1) Same active player: reject lower bid, cleared bidder at same bid, or regressed RTM stage
   if(old.cur&&nw.cur&&old.cur==nw.cur){
    if(old.rtm_on&&!nw.rtm_on)return false;
    if(!old.rtm_on&&!nw.rtm_on){
     if(+nw.bid<+old.bid)return false;
     if(+nw.bid==+old.bid&&old.bidder&&!nw.bidder)return false;
-    if(+nw.bid==+old.bid&&old.bidder==nw.bidder&&old.ends_at&&nw.ends_at&&Date.parse(nw.ends_at)<Date.parse(old.ends_at))return false;
+    if(+nw.bid==+old.bid&&old.bidder==nw.bidder&&source!='api'&&old.ends_at&&nw.ends_at&&Date.parse(nw.ends_at)<Date.parse(old.ends_at))return false;
    }
    if(old.rtm_on&&nw.rtm_on&&(nw.rtm_stage||1)<(old.rtm_stage||1))return false;
   }
   // 2) Already closed this player (SOLD/UNSOLD): reject stale pre-close snapshot showing that same player still live
   if(!old.cur&&old.res_pid&&nw.cur==old.res_pid)return false;
   // 3) Already moved on to a new player: reject stale SOLD/UNSOLD banner for an already-announced previous player
-  if(old.cur&&!nw.cur&&nw.res_kind&&nw.res_pid&&S.seenRes.has(nw.res_kind+'|'+nw.res_pid)&&old.cur!=nw.res_pid)return false;
+  if(old.cur&&!nw.cur&&nw.res_pid&&S.seenRes.has(String(nw.res_pid))&&old.cur!=nw.res_pid)return false;
  }
+
+ // Skip redundant no-op updates (prevents re-rendering / re-flashing SOLD/UNSOLD banners!)
+ const sameState=Boolean(old&&!force&&!rivalOverride&&
+  old.status===nw.status&&old.phase===nw.phase&&old.cur===nw.cur&&
+  old.bidder===nw.bidder&&+old.bid===+nw.bid&&old.ends_at===nw.ends_at&&
+  old.res_kind===nw.res_kind&&old.res_pid===nw.res_pid&&
+  Boolean(old.rtm_on)===Boolean(nw.rtm_on)&&old.rtm_stage===nw.rtm_stage&&
+  +(old.bid_sec||6)===+(nw.bid_sec||6)&&+(old.max_bid||0)===+(nw.max_bid||0)&&
+  old.ret_plan===nw.ret_plan
+ );
+ if(sameState)return false;
 
  const isNewBid=Boolean(old&&nw.cur&&old.cur==nw.cur&&nw.bidder&&!nw.rtm_on&&(nw.bidder!=old.bidder||+nw.bid!=+old.bid));
  const isNewLot=Boolean(nw.cur&&(!old||old.cur!=nw.cur));
  const isNewRtm=Boolean(nw.rtm_on&&(!old||!old.rtm_on||old.rtm_stage!=nw.rtm_stage));
 
- if(isNewBid||isNewLot||isNewRtm||!old||old.cur!==nw.cur){
-  S.bidding=false;
+ if(isNewBid||isNewLot||isNewRtm||!old||old.cur!==nw.cur||source=='api'){
+  if(source!='api'||!S.optBid)S.bidding=false;
   const maxMs=((nw.rtm_on?7:nw.bid_sec)||6)*1000;
   S.lastKey='';
   S.lastShownMs=maxMs;
@@ -589,7 +646,6 @@ function applyRoom(nw,serverMs,source){
    S.off=serverMs-Date.now();
    S.clockSynced=true;
   }else if((isNewBid||isNewLot)&&nw.ends_at&&source=='rt'){
-   // Keep rival/spectator countdown cleanly aligned to full initial bid_sec on fresh bid/lot arrival
    const targetMs=Date.parse(nw.ends_at);
    if(!isNaN(targetMs)){
     const estLeft=targetMs-srvNow();
@@ -607,8 +663,8 @@ function applyRoom(nw,serverMs,source){
 
 async function ld(t){let q=sb.from(t).select().eq(KEY[t],S.code);if(t=='chat')q=q.order('id',{ascending:false}).limit(80);
  const{data}=await q,old=S[t],nw=t=='rooms'?data?.[0]:data||[];
- if(t=='rooms'){if(nw)applyRoom(nw,null,'ld');return}
- S[t]=nw;evt(t,old,nw)}
+ if(t=='rooms'){return nw?applyRoom(nw,null,'ld'):false}
+ S[t]=nw;evt(t,old,nw);return true}
 
 const openr=()=>`<div class=c><div class=row2><b>Live open rooms</b><span class=pill style="background:#10b98122;color:#10b981;border:1px solid #10b98155">${S.open.length}</span><span style="flex:1"></span><button class=ib onclick="refOpen()">↻</button></div>${S.open.map(r=>`<div class=pl><b class=am>${r.code}</b><span class=m>${r.mode} · ${r.status} · host ${esc(r.host)} · ${r.free} free</span><span style="flex:1"></span><button class=ib onclick="S.cc='${r.code}';jn()">Join</button></div>`).join('')||'<p class=m>No open rooms</p>'}</div>`;
 const home=()=>`<div class=cd style="text-align:center"><div class=row2 style="justify-content:space-between;margin-bottom:4px"><span style="padding:2px 10px;border-radius:999px;background:rgba(245,185,53,.16);border:1px solid rgba(245,185,53,.5);color:#ffd700;font-size:10.5px;font-weight:800;letter-spacing:1px">★ OFFICIAL BROADCAST EDITION ★</span><button class=ib style="padding:4px 8px;font-size:12px" onclick="cycleTheme()">🎨 ${(THEMES.find(x=>x[0]==S.theme)||THEMES[0])[1]}</button></div><h1 style="font-size:36px;margin:2px;color:#ffd700;text-shadow:0 2px 14px rgba(245,185,53,.35)">🏏 IPL MEGA AUCTION</h1><div class=m>Play with Friends • Live Multiplayer Broadcast</div></div><div class=c><input id=nm placeholder="Your Name" value="${esc(S.nm)}" oninput="S.nm=this.value" style="width:100%"><div class=m style="margin:10px 0 4px">Choose mode</div><div class=row2 style="flex-wrap:wrap">${[['m1','Mode 1 (No Retention)','IPL 2027 Full Auction (250 Players, Direct Start)'],['m2','Mode 2 (Retention + RTM)','2026 Retention + Mega Auction + RTM'],['classic','Classic (Quick)','30 sample players (No Retention)']].map(([k,t,d])=>`<div class="mode ${(S.md||'m1')==k?'on':''}" onclick="sfxClick();S.md='${k}';render()"><b>${t}</b><div class=m>${d}</div></div>`).join('')}</div>${(S.md||'m1')=='m2'?`<div style="margin-top:10px"><div class=m><b>Select Retention &amp; RTM Option:</b></div><div class=row style="margin-top:4px">${Object.entries(RET_PLANS).map(([k,v])=>`<button class="chip ${(S.rp||'18_14_11_18_14_8')==k?'':'s'}" onclick="sfxClick();S.rp='${k}';render()">${v.label}</button>`).join('')}</div></div>`:''}<br><button class=bb style="width:100%" onclick="mk()">Create Room</button><hr style="border-color:#24242c"><div class=row2><input id=cc placeholder="Room code" value="${esc(S.cc)}" oninput="S.cc=this.value" style="flex:1;text-transform:uppercase"><button onclick="jn()">Join</button></div></div>${openr()}<details class=c><summary><b>How to Play &amp; Auction Rules</b></summary><div class=m style="margin-top:8px">• <b>Mode 1 (No Retention):</b> Full 250-player auction starts directly without any retention or RTM phase.<br>• <b>Mode 2 (Retention + RTM):</b> Choose ₹18/14/11 &amp; ₹18/14/8 (up to 6 retentions) or ₹18/14/11 / ₹18/14/8 (up to 3 retentions); remaining slots become RTM cards.<br>• <b>Classic:</b> Fast 30-player auction without retention.<br>• <b>Flexible Trades (🤝):</b> 1-to-1, 1-to-many, many-to-many &amp; player-for-cash trades (within 25 squad &amp; 8 OS limits), finalized by the Host.<br>• <b>Separate Chat (💬) &amp; Live Bids/Sold Log (📜):</b> Messages stay separate from live bidding prices and sold results.</div></details>`;
@@ -655,8 +711,12 @@ function midJoinPicker(){
 
 const nextSet=()=>{const a=S.room_players.filter(x=>x.status=='pending'&&x.pid!=S.rooms.cur).map(x=>S.P[x.pid]).filter(Boolean).sort((a,b)=>(a.set_order||1)-(b.set_order||1))[0];return a?(a.set_name||'Set '+(a.set_order||1)):'Auction complete'};
 const banner=r=>{const pn=esc(S.P[r.res_pid]?.name||''),paused=r.status=='paused';
- if(r.res_kind=='sold')return `<div class="cd ban" style="border-color:#10b981;background:radial-gradient(circle at center,rgba(16,185,129,.22),var(--c,#09122a) 72%)"><div class="big gr stamp">🔨 SOLD!</div><div style="font-size:18px;margin-top:8px">${bdg(r.res_team)} buys <b>${pn}</b> for <b class=gr>${cr(r.res_price)}</b></div>${r.res_setdone?`<div class=am style="margin-top:6px;font-size:13px">✅ Set Completed · Up Next: <b>${esc(nextSet())}</b></div>`:''}<div class=bar style="margin-top:10px"><i id=rb style="width:100%"></i></div>${paused?'<p class=m>⏸ Paused by host</p>':''}</div>`;
- if(r.res_kind=='unsold')return `<div class="cd ban" style="border-color:#ef4444;background:radial-gradient(circle at center,rgba(239,68,68,.2),var(--c,#09122a) 72%)"><div class="big stamp un">❌ UNSOLD</div><div style="font-size:18px;margin-top:8px"><b>${pn}</b></div>${r.res_setdone?`<div class=am style="margin-top:6px;font-size:13px">✅ Set Completed · Up Next: <b>${esc(nextSet())}</b></div>`:''}<div class=bar style="margin-top:10px"><i id=rb style="width:100%"></i></div>${paused?'<p class=m>⏸ Paused by host</p>':''}</div>`;
+ const resKey=(r.res_kind||'')+'|'+(r.res_pid||'');
+ const isFirstShow=Boolean(r.res_kind&&r.res_pid&&S.stampedRes!==resKey);
+ if(isFirstShow)S.stampedRes=resKey;
+ const animCls=isFirstShow?' anim':'';
+ if(r.res_kind=='sold')return `<div class="cd ban" style="border-color:#10b981;background:radial-gradient(circle at center,rgba(16,185,129,.22),var(--c,#09122a) 72%)"><div class="big gr stamp${animCls}">🔨 SOLD!</div><div style="font-size:18px;margin-top:8px">${bdg(r.res_team)} buys <b>${pn}</b> for <b class=gr>${cr(r.res_price)}</b></div>${r.res_setdone?`<div class=am style="margin-top:6px;font-size:13px">✅ Set Completed · Up Next: <b>${esc(nextSet())}</b></div>`:''}<div class=bar style="margin-top:10px"><i id=rb style="width:100%"></i></div>${paused?'<p class=m>⏸ Paused by host</p>':''}</div>`;
+ if(r.res_kind=='unsold')return `<div class="cd ban" style="border-color:#ef4444;background:radial-gradient(circle at center,rgba(239,68,68,.2),var(--c,#09122a) 72%)"><div class="big stamp un${animCls}">❌ UNSOLD</div><div style="font-size:18px;margin-top:8px"><b>${pn}</b></div>${r.res_setdone?`<div class=am style="margin-top:6px;font-size:13px">✅ Set Completed · Up Next: <b>${esc(nextSet())}</b></div>`:''}<div class=bar style="margin-top:10px"><i id=rb style="width:100%"></i></div>${paused?'<p class=m>⏸ Paused by host</p>':''}</div>`;
  return `<div class="cd ban"><b>⚡ Next player coming up…</b><div class=bar style="margin-top:8px"><i id=rb style="width:100%"></i></div></div>`};
 
 async function commitLateRet(){
@@ -906,8 +966,8 @@ function main(){const r=S.rooms,p=S.P[r.cur],my=myT();
  if(r.status=='ended')return `<div class="cd ban" style="border-color:#f59e0b"><h2>🏆 Auction Ended</h2><p class=m>All sets completed! Check the Franchise Leaderboard below or open 🧳 to build your Playing XI &amp; download your Squad Poster.</p></div>`+leaderboard();
  if(!p)return midJoinPicker()+lateRetBox()+banner(r);
  const nb=r.bidder?+r.bid+inc(+r.bid):+p.base,col=COL[r.bidder]||'#24242c',cap=capHit(p),lead=r.bidder==my;
- const busy=S.bidding&&(Date.now()-S.bidSince)<1200;
- const btnLabel=busy?'⏳ Bidding…':r.status=='paused'?'⏸ Paused':lead?'✅ You Lead':cap||'🔨 BID '+cr(nb);
+ const busy=S.bidding&&!lead&&(Date.now()-S.bidSince)<900;
+ const btnLabel=r.status=='paused'?'⏸ Paused':lead?'✅ You Lead':busy?'⏳ Bidding…':cap||'🔨 BID '+cr(nb);
  const ot=p.team26||p.cur_team,otActive=ot&&S.members.some(m=>m.team==ot&&!m.removed);
  const watched=S.wl.includes(p.id),wLimit=+(S.wmax[p.id]||0),curVal=+(r.bidder?r.bid:p.base);
  const overLimit=watched&&wLimit>0&&curVal>wLimit;
@@ -1109,9 +1169,9 @@ function evt(t,o,n){if(!o||!n||S.ready!==true)return;const now=Date.now();
    if(a&&S.wl.includes(n.cur)){sfxWatch();toast('⭐ Watchlist Target: '+esc(a.name),'tb',2800)}
   }
   if(!n.cur&&n.res_kind&&n.res_pid){
-   const resKey=n.res_kind+'|'+n.res_pid;
-   if(!S.seenRes.has(resKey)){
-    S.seenRes.add(resKey);
+   const pidKey=String(n.res_pid);
+   if(!S.seenRes.has(pidKey)){
+    S.seenRes.add(pidKey);
     const nm=esc(S.P[n.res_pid]?.name||'');
     S.ev.push({t:now,id:'s_'+n.res_pid,k:n.res_kind,m:n.res_kind=='sold'?`🏆 SOLD: <b>${nm}</b> to ${bdg(n.res_team)} for <b class=gr>${cr(n.res_price)}</b>`:`❌ UNSOLD: <b>${nm}</b>`});
     if(n.res_kind=='sold'){sfxSold();confetti()}else sfxUnsold();
@@ -1145,7 +1205,7 @@ function pullRoomsFast(){
  const now=Date.now();
  if(S.pulling||(now-S.lastPull)<260)return;
  S.pulling=1;S.lastPull=now;
- ld('rooms').then(()=>{S.pulling=0;renderSafe()},()=>{S.pulling=0});
+ ld('rooms').then(changed=>{S.pulling=0;if(changed)renderSafe()},()=>{S.pulling=0});
 }
 
 function tick(){
@@ -1154,7 +1214,7 @@ function tick(){
  if(S.trBanner&&Date.now()>=S.trBanner.until){S.trBanner=null;renderSafe()}
  if(r.cur&&!S.P[r.cur]&&!S.pl){S.pl=1;sb.from('players').select().limit(1000).then(({data})=>{(data||[]).forEach(p=>S.P[p.id]=p);S.pl=0;render()},()=>{S.pl=0})}
  if(!r.cur){
-  const na=r.next_at||r.res_until,tot=900,l=Math.max(0,na?Date.parse(na)-srvNow():0),rb=$('#rb');
+  const na=r.next_at||r.res_until,tot=1100,l=Math.max(0,na?Date.parse(na)-srvNow():0),rb=$('#rb');
   if(rb)rb.style.width=Math.max(0,Math.min(100,(l/tot)*100))+'%';
   if(l<=0&&r.status=='live'&&r.phase!='retention'){pullRoomsFast()}
   S.ll=l;S.tk=null;S.lastKey='';rtmSpot(r,0,false);setTitle(r);return;
@@ -1292,10 +1352,27 @@ async function api(path,body){
  try{const t0=performance.now(),{data:{session}}=await sb.auth.getSession();
   const r=await fetch(API_URL+'/rooms/'+S.code+'/'+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+(session?.access_token||'')},body:JSON.stringify(body||{})});
   const rtt=performance.now()-t0,j=await r.json().catch(()=>null);
-  const adjSrvMs=j&&j.server_ms?j.server_ms+rtt/2:null;
+  const d=j&&j.detail;
+  const rawSrvMs=(j&&j.server_ms)||(d&&d.server_ms)||null;
+  const adjSrvMs=rawSrvMs?rawSrvMs+rtt/2:null;
   if(adjSrvMs){S.off=adjSrvMs-Date.now();S.clockSynced=true}
-  if(!r.ok){const d=j&&j.detail;toast('⚠️ '+esc((d&&d.message)||(typeof d=='string'?d:r.statusText)),'te',3000);return false}
+  if(!r.ok){
+   if(d&&d.room){
+    if(S.optBid){
+     const obKey=S.optBid.cur+'|'+S.optBid.team+'|'+S.optBid.bid.toFixed(2);
+     S.seenBids.delete(obKey);
+     S.ev=S.ev.filter(x=>x.id!=='b_'+obKey);
+     S.rooms=S.optBid.prevRoom||S.rooms;
+     S.optBid=null;
+    }
+    applyRoom(d.room,adjSrvMs,'api',true);
+    renderSafe();
+   }
+   toast('⚡ '+esc((d&&d.message)||(typeof d=='string'?d:r.statusText)),r.status==409?'tb':'te',2400);
+   return false;
+  }
   if(j&&j.room){
+   S.optBid=null;
    applyRoom(j.room,adjSrvMs,'api');
    renderSafe();
   }
