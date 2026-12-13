@@ -45,6 +45,7 @@ class AuctionEngine:
         self.sb = sb
         self._locks: Dict[str, asyncio.Lock] = {}
         self._closed_lots: Dict[str, Set[int]] = {}
+        self._known_human_teams: Dict[str, Set[str]] = {}
         self._players_cache: Dict[int, Dict[str, Any]] = {}
         self._task: Optional[asyncio.Task] = None
         self.ai_enabled = os.getenv("AI_ENABLED", "false").lower() == "true"
@@ -77,7 +78,13 @@ class AuctionEngine:
         res = self.sb.table("rooms").select("*").eq("code", code).execute()
         return res.data[0] if res.data else None
 
-    def _active_teams(self, code: str) -> set:
+    def _is_ai_room(self, room: Optional[Dict[str, Any]]) -> bool:
+        if not room:
+            return False
+        mode = (room.get("mode") or "").strip().lower()
+        return self.ai_enabled or bool(room.get("ai_enabled")) or mode == "ai"
+
+    def _active_teams(self, code: str) -> Set[str]:
         mem_res = (
             self.sb.table("members")
             .select("team")
@@ -86,6 +93,43 @@ class AuctionEngine:
             .execute()
         )
         return {m["team"] for m in (mem_res.data or []) if m.get("team")}
+
+    def _detect_ai_handover_sync(self, room: Dict[str, Any]) -> None:
+        """
+        Detects when a friend joins mid-auction and claims an AI-controlled franchise,
+        posting a live handover alert to the room chat.
+        """
+        code = room["code"]
+        current_humans = self._active_teams(code)
+        prev_humans = self._known_human_teams.get(code)
+        if prev_humans is None:
+            self._known_human_teams[code] = set(current_humans)
+            return
+
+        newly_claimed = current_humans - prev_humans
+        self._known_human_teams[code] = set(current_humans)
+
+        for team in sorted(newly_claimed):
+            try:
+                mem_res = (
+                    self.sb.table("members")
+                    .select("name")
+                    .eq("room", code)
+                    .eq("team", team)
+                    .eq("removed", False)
+                    .limit(1)
+                    .execute()
+                )
+                m_name = mem_res.data[0]["name"] if mem_res.data else "A player"
+                self.sb.table("chat").insert(
+                    {
+                        "room": code,
+                        "name": "🤖 AI HANDOVER",
+                        "msg": f"{m_name} joined mid-auction and took control of {team} from AI!",
+                    }
+                ).execute()
+            except Exception as exc:
+                logger.warning("AI handover chat notice skipped for %s/%s: %s", code, team, exc)
 
     async def _ensure_room_seeded(self, room: Dict[str, Any], apply_retentions: bool = False):
         """
@@ -133,10 +177,7 @@ class AuctionEngine:
                         retained_owner_slab[pid] = (tm, slab)
 
             all_players = list(self._players_cache.values())
-            if mode == "classic":
-                pool_players = [p for p in all_players if p.get("pool") == "classic"] or all_players[:30]
-            else:
-                pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
+            pool_players = [p for p in all_players if p.get("pool") == "v2"] or all_players
 
             rp_res = self.sb.table("room_players").select("pid,status").eq("room", code).execute()
             existing_rp = {r["pid"]: r["status"] for r in (rp_res.data or [])}
@@ -241,11 +282,10 @@ class AuctionEngine:
         stats = self._team_stats(room["code"], team)
         if stats["purse"] < price:
             return f"Insufficient purse (₹{stats['purse']:.2f} Cr left)"
-        if room.get("mode") != "classic":
-            if stats["squad"] >= 25:
-                return "Squad full (25/25)"
-            if player.get("country", "India") != "India" and stats["overseas"] >= 8:
-                return "Overseas limit reached (8/8)"
+        if stats["squad"] >= 25:
+            return "Squad full (25/25)"
+        if player.get("country", "India") != "India" and stats["overseas"] >= 8:
+            return "Overseas limit reached (8/8)"
         return None
 
     # -------------------- PUBLIC API ACTIONS --------------------
@@ -297,14 +337,12 @@ class AuctionEngine:
                         {"message": "RTM decision in progress", "room": room, "server_ms": now_ms},
                     )
 
-                # Guard 1: Ensure client is bidding on the EXACT player currently on the block
                 if expected_cur is not None and int(expected_cur) != int(room["cur"]):
                     raise HTTPException(
                         409,
                         {"message": "Player already changed", "room": room, "server_ms": now_ms},
                     )
 
-                # Small 250ms in-flight grace if player hasn't been hammered down yet
                 ends_at_cur = parse_ts(room.get("ends_at"))
                 if ends_at_cur and now > (ends_at_cur + timedelta(milliseconds=250)):
                     raise HTTPException(
@@ -335,8 +373,6 @@ class AuctionEngine:
                     else round(base_price, 2)
                 )
 
-                # Guard 2 (FIRST TEAM WINS): If another team already won the exact price this user clicked,
-                # reject cleanly and send back the winning team's room state!
                 if expected_bid is not None and abs(round(float(expected_bid), 2) - new_bid) > 0.001:
                     raise HTTPException(
                         409,
@@ -359,7 +395,6 @@ class AuctionEngine:
                 stamp_now = utc_now()
                 new_ends_at = stamp_now + timedelta(seconds=bid_sec)
 
-                # Atomic DB update (avoids NULL rtm_on & float equality traps while preventing multi-worker races)
                 q = (
                     self.sb.table("rooms")
                     .update(
@@ -493,7 +528,6 @@ class AuctionEngine:
                 r = self._get_room(code)
                 now = utc_now()
                 if act in ("start", "finish_retention"):
-                    # Do NOT wipe the first player if the auction is already live with an active lot
                     if r.get("status") == "live" and r.get("phase") == "auction" and r.get("cur"):
                         return {
                             "ok": True,
@@ -501,23 +535,31 @@ class AuctionEngine:
                             "server_ms": int(now.timestamp() * 1000),
                         }
                     self._closed_lots[code] = set()
+                    self._known_human_teams[code] = self._active_teams(code)
                     sec = max(3, min(30, int(r.get("bid_sec") or 6)))
-                    self.sb.table("rooms").update(
-                        {
-                            "status": "live",
-                            "phase": "auction",
-                            "late_join": True,
-                            "rtm_on": False,
-                            "bid_sec": sec,
-                            "cur": None,
-                            "bid": 0,
-                            "bidder": None,
-                            "res_kind": None,
-                            "res_pid": None,
-                            "next_at": iso(now),
-                        }
-                    ).eq("code", code).execute()
-                    # Extra 1.0s grace on the very first player so all screens load cleanly before timer expires
+                    is_ai_mode = (r.get("mode") or "").strip().lower() == "ai"
+                    upd_start: Dict[str, Any] = {
+                        "status": "live",
+                        "phase": "auction",
+                        "late_join": True,
+                        "rtm_on": False,
+                        "bid_sec": sec,
+                        "cur": None,
+                        "bid": 0,
+                        "bidder": None,
+                        "res_kind": None,
+                        "res_pid": None,
+                        "next_at": iso(now),
+                    }
+                    if is_ai_mode:
+                        upd_start["ai_enabled"] = True
+
+                    try:
+                        self.sb.table("rooms").update(upd_start).eq("code", code).execute()
+                    except Exception:
+                        upd_start.pop("ai_enabled", None)
+                        self.sb.table("rooms").update(upd_start).eq("code", code).execute()
+
                     self._advance_next_lot_sync(self._get_room(code), extra_sec=1.0)
 
                 elif act == "settings" and payload:
@@ -539,11 +581,14 @@ class AuctionEngine:
                         upd_fields["ret_visible"] = bool(payload["ret_visible"])
                     if "listed" in payload:
                         upd_fields["listed"] = bool(payload["listed"])
+                    if "ai_enabled" in payload:
+                        upd_fields["ai_enabled"] = bool(payload["ai_enabled"])
                     if upd_fields:
                         try:
                             self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
                         except Exception:
                             upd_fields.pop("ret_plan", None)
+                            upd_fields.pop("ai_enabled", None)
                             if upd_fields:
                                 self.sb.table("rooms").update(upd_fields).eq("code", code).execute()
 
@@ -567,6 +612,7 @@ class AuctionEngine:
                         self._mark_unsold_sync(r, player)
 
                 elif act == "end":
+                    self._known_human_teams.pop(code, None)
                     self.sb.table("rooms").update(
                         {"status": "ended", "cur": None, "rtm_on": False}
                     ).eq("code", code).execute()
@@ -606,6 +652,10 @@ class AuctionEngine:
                 if not room or room.get("status") != "live" or room.get("phase") == "retention":
                     return
 
+                is_ai_active = self._is_ai_room(room)
+                if is_ai_active:
+                    self._detect_ai_handover_sync(room)
+
                 now = utc_now()
                 cur_pid = room.get("cur")
 
@@ -615,7 +665,6 @@ class AuctionEngine:
                         self._advance_next_lot_sync(room)
                     return
 
-                # If current player was retained mid-auction (status != 'pending'), clear & advance immediately
                 rp_cur = (
                     self.sb.table("room_players")
                     .select("status")
@@ -653,10 +702,10 @@ class AuctionEngine:
                             self._handle_hammer_down_sync(room, player)
                     return
 
-                if (self.ai_enabled or room.get("ai_enabled")) and not room.get("rtm_on"):
+                if is_ai_active and not room.get("rtm_on"):
                     remaining_s = (ends_at - now).total_seconds()
                     bid_sec = int(room.get("bid_sec") or 6)
-                    if 0.8 <= remaining_s <= max(1.2, bid_sec - 1.0) and random.random() < 0.18:
+                    if 0.6 <= remaining_s <= max(1.2, bid_sec - 0.8) and random.random() < 0.22:
                         self._try_ai_bid_sync(room, player)
 
             await asyncio.to_thread(_tick_sync)
@@ -720,7 +769,6 @@ class AuctionEngine:
         if pid in closed:
             return
 
-        # Verify player is still 'pending' in DB before committing sale (prevents duplicate SOLD)
         chk = (
             self.sb.table("room_players")
             .select("status")
@@ -757,7 +805,6 @@ class AuctionEngine:
         set_done = self._is_set_done(code, player)
         wait = timedelta(seconds=1.1)
 
-        # Idempotent guard: only mark unsold if player is still 'pending'
         upd_rp = (
             self.sb.table("room_players")
             .update({"status": "unsold"})
@@ -801,6 +848,7 @@ class AuctionEngine:
         )
         pending_pids = [r["pid"] for r in (pend_res.data or [])]
         if not pending_pids:
+            self._known_human_teams.pop(code, None)
             self.sb.table("rooms").update(
                 {"status": "ended", "cur": None, "rtm_on": False}
             ).eq("code", code).execute()
@@ -855,13 +903,27 @@ class AuctionEngine:
         if max_cap > 0 and new_bid > max_cap:
             return
 
-        ai_ceiling = min(18.0, base_price * random.uniform(3.5, 7.5))
+        set_ord = int(player.get("set_order") or 8)
+        star_mult = random.uniform(4.5, 8.5) if set_ord <= 3 else random.uniform(2.5, 5.5)
+        max_cap_by_set = 20.0 if set_ord <= 3 else 12.0
+        ai_ceiling = min(max_cap_by_set, base_price * star_mult)
         if new_bid > ai_ceiling:
             return
 
         random.shuffle(ai_teams)
+        latest_humans = self._active_teams(code)
         for team in ai_teams:
+            if team in latest_humans:
+                continue
+            stats = self._team_stats(code, team)
+            slots_needed = max(0, 18 - stats["squad"] - 1)
+            safe_purse = stats["purse"] - (slots_needed * 0.30)
+            if safe_purse < new_bid:
+                continue
             if self._can_acquire(room, team, player, new_bid) is None:
+                # Final takeover guard right before writing the bid
+                if team in self._active_teams(code):
+                    continue
                 bid_sec = max(3, min(30, int(room.get("bid_sec") or 6)))
                 q = (
                     self.sb.table("rooms")
